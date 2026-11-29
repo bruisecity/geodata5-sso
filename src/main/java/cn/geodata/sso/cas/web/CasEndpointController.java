@@ -81,22 +81,25 @@ public class CasEndpointController {
             HttpServletRequest request,
             HttpServletResponse response) throws IOException {
 
+        // P0-3 fix (quality review 2026-11-29): the whitelist check used to run AFTER the ticket was
+        // issued, so an already-authenticated user hitting /login?service=http://evil.example.com
+        // got a valid ST redirected to the attacker's domain (credential leak via open redirect),
+        // and STRICT mode did not help because the check came too late. The check is now the first
+        // thing that happens, before the "already authenticated" branch.
+        if (service != null && !service.isBlank() && !services.isAllowed(service)) {
+            return serviceNotAuthorized(service, response);
+        }
+
         // Already authenticated and a service was requested: issue the ST and bounce back,
         // exactly like the legacy webflow's "service" path.
         Authentication auth = SecurityContextHolder.getContext().getAuthentication();
         if (auth != null && auth.isAuthenticated() && auth.getPrincipal() instanceof CasUserPrincipal p
                 && service != null && !service.isBlank()) {
+            if (!isAllowedAbsoluteRedirect(service)) {
+                return serviceNotAuthorized(service, response);
+            }
             String st = issueServiceTicket(p, service, request);
             redirectToService(service, st, response);
-            return null;
-        }
-
-        if (service != null && !service.isBlank() && !services.isAllowed(service)) {
-            response.setStatus(HttpServletResponse.SC_FORBIDDEN);
-            response.setContentType(CasResponseRenderer.FAILURE_CONTENT_TYPE);
-            response.getWriter().write(renderer.serviceValidationFailure(
-                    CasFailureCode.INVALID_SERVICE_NOT_AUTHORIZED,
-                    "Service [" + service + "] is not authorized"));
             return null;
         }
 
@@ -234,16 +237,7 @@ public class CasEndpointController {
     }
 
     public String readTicketGrantingCookie(HttpServletRequest request) {
-        if (request.getCookies() == null) {
-            return null;
-        }
-        String name = props.getCas().getTicketCookieName();
-        for (var c : request.getCookies()) {
-            if (name.equals(c.getName())) {
-                return c.getValue();
-            }
-        }
-        return null;
+        return CookieAttributes.read(request, props.getCas().getTicketCookieName());
     }
 
     public void writeTicketGrantingCookie(String tgtId, HttpServletRequest request, HttpServletResponse response) {
@@ -255,7 +249,8 @@ public class CasEndpointController {
         // /cas and / can both see the TGT.
         cookie.setPath(path == null || path.isBlank() ? "/" : path);
         cookie.setHttpOnly(true);
-        cookie.setSecure(request.isSecure());
+        // P1-4: SameSite=Lax always, Secure when configured (prod) or when the request is over TLS.
+        CookieAttributes.applySecurity(cookie, request, props);
         cookie.setMaxAge((int) props.getCas().getTicketGrantingTicketMaxLifetime().toSeconds());
         if (response != null) {
             response.addCookie(cookie);
@@ -271,10 +266,45 @@ public class CasEndpointController {
         cookie.setPath(props.getCas().getTicketCookiePath() == null ? "/" : props.getCas().getTicketCookiePath());
         cookie.setMaxAge(0);
         cookie.setHttpOnly(true);
+        cookie.setAttribute("SameSite", "Lax");
         response.addCookie(cookie);
     }
 
+    /**
+     * Issues a CAS profile failure response for a service that may not receive a ticket.
+     *
+     * <p>Shared by the login GET path and by the login success handler so both reject identically.
+     */
+    Object serviceNotAuthorized(String service, HttpServletResponse response) throws IOException {
+        response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+        response.setContentType(CasResponseRenderer.FAILURE_CONTENT_TYPE);
+        response.getWriter().write(renderer.serviceValidationFailure(
+                CasFailureCode.INVALID_SERVICE_NOT_AUTHORIZED,
+                "Service [" + service + "] is not authorized"));
+        return null;
+    }
+
+    /**
+     * Defence in depth for the redirect itself (P0-3): only an absolute http(s) URL that the
+     * registry allowed may be redirected to, so a malformed or scheme-relative value cannot turn
+     * into an open redirect even if the registry decision were wrong.
+     */
+    boolean isAllowedAbsoluteRedirect(String service) {
+        return service != null && !service.isBlank()
+                && isAbsoluteHttpUrl(service)
+                && services.isAllowed(service);
+    }
+
     private void redirectToService(String service, String ticket, HttpServletResponse response) throws IOException {
+        if (!isAllowedAbsoluteRedirect(service)) {
+            // should be unreachable: callers verify first. Fail closed instead of redirecting.
+            response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+            response.setContentType(CasResponseRenderer.FAILURE_CONTENT_TYPE);
+            response.getWriter().write(renderer.serviceValidationFailure(
+                    CasFailureCode.INVALID_SERVICE_NOT_AUTHORIZED,
+                    "Redirect target is not an authorized absolute service URL"));
+            return;
+        }
         response.sendRedirect(appendQuery(service, "ticket=" + ticket));
     }
 

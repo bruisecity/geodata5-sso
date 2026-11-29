@@ -16,7 +16,11 @@ services:
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/sso
       SPRING_DATASOURCE_USERNAME: ${PG_USER:-sso}
       SPRING_DATASOURCE_PASSWORD: ${PG_PASSWORD:?set in .env}
-      SPRING_DATA_REDIS_HOST: redis
+      SPRING_DATA_REDIS_HOST: ${SSO_REDIS_HOST:-redis}
+      # P0-6: legacy t_customer lives in MySQL, read-only account, second pool.
+      LEGACY_DB_URL: ${LEGACY_DB_URL:-}
+      LEGACY_DB_USERNAME: ${LEGACY_DB_USERNAME:-}
+      LEGACY_DB_PASSWORD: ${LEGACY_DB_PASSWORD:-}
     env_file:
       - .env
     restart: unless-stopped
@@ -29,9 +33,13 @@ services:
       POSTGRES_PASSWORD: ${PG_PASSWORD:?set in .env}
     volumes:
       - pgdata:/var/lib/postgresql/data
-      # first-boot: apply the schema in sql/sas/ and src/main/resources/db/schema-cas.sql
+      # first-boot: apply ONLY our own tables (sql/sas + schema.sql + schema-cas.sql).
+      # P0-6: schema-cas.sql used to carry `CREATE TABLE t_customer`, which meant production
+      # PostgreSQL grew a fake legacy table. t_customer now lives in schema-local-legacy.sql and
+      # is applied by the local/test profile only - never here. The real legacy table is in MySQL.
       - ../sql/sas:/docker-entrypoint-initdb.d/01-sas:ro
-      - ../src/main/resources/db/schema-cas.sql:/docker-entrypoint-initdb.d/02-cas.sql:ro
+      - ../src/main/resources/db/schema.sql:/docker-entrypoint-initdb.d/02-schema.sql:ro
+      - ../src/main/resources/db/schema-cas.sql:/docker-entrypoint-initdb.d/03-cas.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${PG_USER:-sso} -d sso"]
       interval: 5s

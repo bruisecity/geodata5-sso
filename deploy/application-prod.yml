@@ -1,45 +1,84 @@
 # Production overlay. Mount at /app/config/application-prod.yml (or bake into image).
 # Secrets come from environment variables, never from this file.
+#
+# P0-6 (quality review 2026-11-29): there are now TWO data sources. `spring.datasource` holds OUR
+# tables (PostgreSQL, read-write). `sso.legacy.datasource` holds the legacy t_customer table
+# (MySQL, read-only account, strategy S1). Before this, both pointed at one PostgreSQL URL, so
+# the "legacy is read-only" claim had no structural backing at all.
 spring:
   datasource:
-    url: ${LEGACY_SSO_DB_URL:jdbc:postgresql://localhost:5432/sso}
-    username: ${LEGACY_SSO_DB_USER:sso}
-    password: ${LEGACY_SSO_DB_PASSWORD}
+    url: ${SSO_DB_URL:${LEGACY_SSO_DB_URL:jdbc:postgresql://localhost:5432/sso}}
+    username: ${SSO_DB_USER:${LEGACY_SSO_DB_USER:sso}}
+    password: ${SSO_DB_PASSWORD:${LEGACY_SSO_DB_PASSWORD}}
   data:
     redis:
       host: ${SSO_REDIS_HOST:localhost}
-      port: 6379
+      port: ${SSO_REDIS_PORT:6379}
+      password: ${SSO_REDIS_PASSWORD:}
   sql:
     init:
       mode: never   # schema applied once at first boot, not per restart
 
 server:
   port: 9000
+  # P1-4: behind TLS-terminating ingress the container only sees plain HTTP. Without this,
+  # request.isSecure() is false and any Secure-flag decision degrades silently.
+  forward-headers-strategy: framework
   # T-14 closed: production mount is the ROOT path; keep it empty.
   servlet:
     context-path: ""
     session:
       cookie:
         name: GEODATA5SSID
+        same-site: lax     # P1-4: explicit, not left to the browser default
+        http-only: true
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info   # P1-6: metrics/prometheus are NOT on the public listener
 
 sso:
   issuer: ${SSO_ISSUER:http://auth.geodata5.cn}
+  jwt:
+    # P0-5: PEM (PKCS#8 + public key) mounted as a secret keeps the JWKS contract stable across
+    # restarts and across instances. Empty = read/persist from the sso_signing_key table instead.
+    signing-key-path: ${SSO_JWT_SIGNING_KEY_PATH:}
   cas:
     mount-paths:
       - ""        # production reality: bare root
       - /cas      # hedge kept: any legacy client hardcoding /cas still works
     ticket-cookie-path: /
     ticket-cookie-name: CASTGC
-    service-registry-mode: LENIENT   # flip to STRICT once the service inventory is complete
+    # P1-4: Secure is forced in production; the local profile keeps plain HTTP working.
+    cookie-secure: true
+    # P0-3: STRICT. Switching to LENIENT re-opens the open-redirect/ST-leak surface verified by the
+    # quality review; only do it with every legacy service registered first.
+    service-registry-mode: STRICT
     service-ticket-ttl: 10s
     ticket-granting-ticket-max-lifetime: 8h
     ticket-granting-ticket-idle-timeout: 2h
     login-page:
-      captcha-required: true         # enable once the captcha integration is confirmed
+      captcha-required: true         # enabled AND actually verified by CasCaptchaValidationFilter (P0-4)
   legacy:
     enabled: true
     created-from-filter: CAS         # production: match the legacy auth SQL exactly
     upgrade-password-on-login: true
+    # Kept for traceability; the enforced boundary is now the second data source below plus
+    # LegacyReadOnlyGuard, which refuses writes in code (P0-6).
     read-only-source-of-truth: true
+    table: t_customer
+    username-column: username
+    lock-threshold: 5
+    # P0-6: the legacy MySQL instance. Use a READ-ONLY account; the pool is created with
+    # readOnly=true and every write path throws before the driver sees the statement.
+    datasource:
+      url: ${LEGACY_DB_URL}
+      username: ${LEGACY_DB_USERNAME}
+      password: ${LEGACY_DB_PASSWORD}
+      driver-class-name: com.mysql.cj.jdbc.Driver
+      hikari:
+        maximum-pool-size: 8
   bootstrap:
     seed: false                      # never seed demo data in production

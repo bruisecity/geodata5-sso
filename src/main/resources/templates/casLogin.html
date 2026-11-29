@@ -78,27 +78,13 @@
         密码提交方式与旧系统一致（浏览器端先做 MD5 摘要）。
     </div>
 </div>
-<script>
-    // Legacy front-end digest: hex_md5(password + "{" + username + "}").
-    // The stored legacy value IS this digest, compared as plain text server side, so the browser must
-    // still produce it for accounts that have not been upgraded yet. Once an account is upgraded the
-    // server-side BCrypt path accepts the raw password too, but the digest form keeps old clients working.
-    //
-    // In local/dev we submit the raw password so scripted smoke tests work; toggle with the
-    // sso.cas.login-page.frontend-md5 flag rendered below.
-    var FRONTEND_MD5 = /*[[${frontendMd5}]]*/ false;
-    if (FRONTEND_MD5) {
-        document.querySelectorAll('form').forEach(function (f) {
-            f.addEventListener('submit', function () {
-                var u = f.querySelector('input[name=username]');
-                var p = f.querySelector('input[name=password]');
-                if (u && p && p.value && !p.dataset.hashed) {
-                    p.value = hexMd5(p.value + '{' + u.value + '}');
-                    p.dataset.hashed = '1';
-                }
-            });
-        });
-    }
-</script>
+<!--
+      The browser posts the RAW password here; the server computes the legacy digest
+      hex_md5(password + "{" + username + "}") itself (LegacyUserRepository#legacyDigest) and
+      compares it with the stored legacy column. A legacy client that still MD5s on the client
+      (casLoginView.jsp + res/js/md5.js) keeps working unchanged: the server also accepts a
+      value that already has the 32-hex digest shape. Removing the client-side hash avoids
+      shipping an untested MD5 implementation in this page - see docs/verification.md (dual track).
+    -->
 </body>
 </html>

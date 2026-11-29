@@ -1,7 +1,8 @@
 package cn.geodata.sso.config;
 
+import cn.geodata.sso.cas.web.CasCaptchaValidationFilter;
+import cn.geodata.sso.cas.web.CasLoginOriginValidationFilter;
 import cn.geodata.sso.user.LegacyDualPasswordAuthenticationProvider;
-import java.util.List;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.annotation.Order;
@@ -9,7 +10,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
-import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.crypto.factory.PasswordEncoderFactories;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.oauth2.server.resource.web.BearerTokenAuthenticationEntryPoint;
 import org.springframework.security.oauth2.server.resource.web.access.BearerTokenAccessDeniedHandler;
@@ -24,9 +25,13 @@ import org.springframework.security.web.util.matcher.RequestMatcher;
  *
  * <p>Important Boot 4.x behaviour: {@code OAuth2AuthorizationServerAutoConfiguration} backs off as
  * soon as we declare our own {@code SecurityFilterChain}, so the authorization server is wired
- * explicitly here and in {@link AuthorizationServerConfig}. The three chains, in order:
+ * explicitly here and in {@link AuthorizationServerConfig}.
+ *
+ * <p>Four chains, in order:
  *
  * <ol>
+ *   <li><strong>Actuator</strong> - separate chain, {@code ROLE_ACTUATOR} required (P1-6). Metrics
+ *       must not be readable anonymously: JVM/heap/thread tags are reconnaissance material.</li>
  *   <li><strong>Authorization server endpoints</strong> - SAS matcher, Bearer-authenticated exits.</li>
  *   <li><strong>CAS compatibility endpoints</strong> - {@code /login}, {@code /cas/**} and the bare
  *       root variants; form login lives here because the legacy login page posts to {@code /login}.</li>
@@ -37,10 +42,23 @@ import org.springframework.security.web.util.matcher.RequestMatcher;
 @Configuration
 public class SecurityConfig {
 
+    /**
+     * P0-2 fix (quality review 2026-11-29): this used to be a bare {@code new BCryptPasswordEncoder()}.
+     *
+     * <p>Spring Authorization Server's {@code OAuth2ClientAuthenticationConfigurer} pulls any
+     * {@code PasswordEncoder} bean out of the context via {@code getOptionalBean} and installs it
+     * <em>instead of</em> its own delegating encoder. A bare BCrypt encoder then receives the stored
+     * client secret - which carried a {@code {noop}} prefix - and {@code matches()} can only answer
+     * false, so every confidential client got {@code 401 invalid_client} with a correct secret.
+     *
+     * <p>The delegating encoder reads the {@code {id}} prefix and dispatches: {@code {noop}} plain
+     * text, {@code {bcrypt}} BCrypt. Client secrets are now stored as {@code {bcrypt}}, user
+     * credentials written by {@link BootstrapSeeder} are also {@code {bcrypt}}, and any value we did
+     * not write ({@code {noop}}-style historical rows) still resolves.
+     */
     @Bean
     public PasswordEncoder passwordEncoder() {
-        // New hashes are BCrypt; legacy values are compared as plain text by the provider, never here.
-        return new BCryptPasswordEncoder();
+        return PasswordEncoderFactories.createDelegatingPasswordEncoder();
     }
 
     /**
@@ -80,6 +98,31 @@ public class SecurityConfig {
     }
 
     /**
+     * Chain 0: actuator. Separate chain with its own authority requirement (P1-6).
+     *
+     * <p>Before this fix {@code /actuator/metrics} answered 200 anonymously with the full tag list,
+     * because it fell through to the catch-all chain's {@code anyRequest().permitAll()}.
+     */
+    @Bean
+    @Order(0)
+    public SecurityFilterChain actuatorChain(HttpSecurity http) throws Exception {
+        http.securityMatcher(PathPatternRequestMatcher.pathPattern("/actuator/**"))
+                .authorizeHttpRequests(auth -> auth
+                        // Liveness/readiness must stay reachable for the container healthcheck;
+                        // they expose no tags. Everything else needs the management role.
+                        .requestMatchers(
+                                PathPatternRequestMatcher.pathPattern("/actuator/health"),
+                                PathPatternRequestMatcher.pathPattern("/actuator/health/**"),
+                                PathPatternRequestMatcher.pathPattern("/actuator/info")).permitAll()
+                        .anyRequest().hasRole("ACTUATOR"))
+                .httpBasic(basic -> {
+                })
+                .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .csrf(AbstractHttpConfigurer::disable);
+        return http.build();
+    }
+
+    /**
      * Chain 1: the authorization server's own endpoints.
      *
      * <p>Declared as a plain chain (rather than via the convenience
@@ -101,6 +144,24 @@ public class SecurityConfig {
                         .oidc(org.springframework.security.config.Customizer.withDefaults()))
                 .authorizeHttpRequests(auth -> auth.anyRequest().authenticated())
                 .exceptionHandling(ex -> ex
+                        // The authorization endpoint is a BROWSER flow: an unauthenticated visitor
+                        // must be sent to the login page. Returning Bearer 401 here (found by the
+                        // P0-1 HTTP test) means no browser can ever start an authorization code
+                        // flow - the endpoint "works" only for callers that already hold a session.
+                        .defaultAuthenticationEntryPointFor(
+                                new org.springframework.security.web.authentication
+                                        .LoginUrlAuthenticationEntryPoint("/login"),
+                                PathPatternRequestMatcher.pathPattern("/oauth2/authorize"))
+                        // Token/introspect/revoke are machine endpoints: 401 + Bearer challenge.
+                        .defaultAuthenticationEntryPointFor(
+                                new BearerTokenAuthenticationEntryPoint(),
+                                PathPatternRequestMatcher.pathPattern("/oauth2/token"))
+                        .defaultAuthenticationEntryPointFor(
+                                new BearerTokenAuthenticationEntryPoint(),
+                                PathPatternRequestMatcher.pathPattern("/oauth2/introspect"))
+                        .defaultAuthenticationEntryPointFor(
+                                new BearerTokenAuthenticationEntryPoint(),
+                                PathPatternRequestMatcher.pathPattern("/oauth2/revoke"))
                         .defaultAuthenticationEntryPointFor(
                                 new BearerTokenAuthenticationEntryPoint(),
                                 PathPatternRequestMatcher.pathPattern("/oauth2/**"))
@@ -128,9 +189,23 @@ public class SecurityConfig {
     public SecurityFilterChain casChain(HttpSecurity http,
                                         LegacyDualPasswordAuthenticationProvider provider,
                                         CasServiceTicketSuccessHandler casServiceTicketSuccessHandler,
+                                        cn.geodata.sso.cas.captcha.CaptchaService captchaService,
                                         SsoProperties props) throws Exception {
         http.securityMatcher(casPaths())
                 .csrf(AbstractHttpConfigurer::disable) // legacy JSP posted no CSRF token
+                // P1-3 fix: CSRF stays disabled for protocol compatibility, but a cross-site POST
+                // must not be able to drive a login. SameSite=Lax on the session/ticket cookies
+                // (see CookieAttributes) plus this strict Origin/Referer gate close that hole.
+                .addFilterBefore(
+                        new CasLoginOriginValidationFilter(loginAcceptedPaths(props)),
+                        org.springframework.security.web.authentication
+                                .UsernamePasswordAuthenticationFilter.class)
+                // P0-4 fix: the captcha was rendered but never verified. This filter runs before
+                // authentication and rejects a login whose captcha is missing or wrong.
+                .addFilterBefore(
+                        new CasCaptchaValidationFilter(captchaService, props, loginAcceptedPaths(props)),
+                        org.springframework.security.web.authentication
+                                .UsernamePasswordAuthenticationFilter.class)
                 // Both mount prefixes must authenticate (T-14). Spring Security's form-login filter
                 // matches exactly one processing URL, so the inbound POST path is rewritten onto the
                 // canonical one and the original prefix is recorded for the redirect handlers.
@@ -212,6 +287,8 @@ public class SecurityConfig {
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(
                                 PathPatternRequestMatcher.pathPattern("/api/**")).authenticated()
+                        // P1-6: actuator is handled by chain 0; this catch-all must not open it again.
+                        .requestMatchers(PathPatternRequestMatcher.pathPattern("/actuator/**")).denyAll()
                         .anyRequest().permitAll())
                 .oauth2ResourceServer(rs -> rs
                         .jwt(jwt -> {

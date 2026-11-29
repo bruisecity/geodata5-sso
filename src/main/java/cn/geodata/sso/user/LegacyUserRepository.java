@@ -1,6 +1,7 @@
 package cn.geodata.sso.user;
 
 import cn.geodata.sso.cas.attr.CasPrincipalAttributes;
+import cn.geodata.sso.config.LegacyDataSourceConfig;
 import cn.geodata.sso.config.SsoProperties;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -9,6 +10,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -39,12 +41,23 @@ import org.springframework.transaction.annotation.Transactional;
 @Component
 public class LegacyUserRepository {
 
+    /**
+     * Pool for our OWN extension tables (sso_user_credential / sso_login_audit). Never the legacy
+     * table: the legacy boundary has its own read-only pool (P0-6).
+     */
     private final JdbcTemplate jdbc;
+
+    /** Pool for the legacy {@code t_customer} - external MySQL read-only account in production. */
+    private final JdbcTemplate legacyJdbc;
+
     private final SsoProperties props;
     private final PasswordEncoder passwordEncoder;
 
-    public LegacyUserRepository(JdbcTemplate jdbc, SsoProperties props, PasswordEncoder passwordEncoder) {
+    public LegacyUserRepository(JdbcTemplate jdbc,
+                                @Qualifier(LegacyDataSourceConfig.LEGACY_JDBC_TEMPLATE) JdbcTemplate legacyJdbc,
+                                SsoProperties props, PasswordEncoder passwordEncoder) {
         this.jdbc = jdbc;
+        this.legacyJdbc = legacyJdbc;
         this.props = props;
         this.passwordEncoder = passwordEncoder;
     }
@@ -66,7 +79,8 @@ public class LegacyUserRepository {
                 + l.getPasswordColumn() + " as password "
                 + "from " + l.getTable()
                 + " where " + l.getUsernameColumn() + " = ?";
-        List<LegacyUser> rows = jdbc.query(sql, LEGACY_ROW_MAPPER, username);
+        // Legacy table -> read-only pool. Only SELECT is ever issued here.
+        List<LegacyUser> rows = legacyJdbc.query(sql, LEGACY_ROW_MAPPER, username);
         return rows.stream().findFirst();
     }
 
@@ -88,7 +102,8 @@ public class LegacyUserRepository {
     public Optional<UserCredentialState> findCredentialState(String username) {
         try {
             List<UserCredentialState> rows = jdbc.query(
-                    "select username, password_hash, password_scheme, upgraded, updated_at "
+                    "select username, password_hash, password_scheme, upgraded, updated_at, "
+                            + "alternate_password_hash, alternate_password_scheme "
                             + "from sso_user_credential where username = ?",
                     (rs, i) -> new UserCredentialState(
                             rs.getString("username"),
@@ -96,7 +111,9 @@ public class LegacyUserRepository {
                             rs.getString("password_scheme"),
                             rs.getBoolean("upgraded"),
                             rs.getTimestamp("updated_at") == null ? null
-                                    : rs.getTimestamp("updated_at").toInstant()),
+                                    : rs.getTimestamp("updated_at").toInstant(),
+                            rs.getString("alternate_password_hash"),
+                            rs.getString("alternate_password_scheme")),
                     username);
             return rows.stream().findFirst();
         } catch (RuntimeException ex) {
@@ -137,15 +154,90 @@ public class LegacyUserRepository {
     }
 
     /**
-     * Writes the new BCrypt hash plus the upgrade flag into <em>our own</em> table.
+     * Dual-track upgrade (task instruction, 2026-11-29).
      *
-     * <p>Called inside the authentication transaction together with the credential check, so a
-     * successful login always leaves a consistent state.
+     * <p>The behaviour disagreement the review flagged: {@code presented} is either the browser
+     * MD5 digest or a raw password, depending on the client, and encoding only one of them means the
+     * other client can never log in again. Architecture 5.7 (as available) does not pin this down,
+     * so both tracks are stored:
+     *
+     * <ul>
+     *   <li>{@code BCRYPT} - BCrypt of the raw password, for scripted clients and any future
+     *       "front end submits plaintext" migration.</li>
+     *   <li>{@code BCRYPT_LEGACY_DIGEST} - BCrypt of the legacy digest, for the current JSP, which
+     *       still posts {@code hex_md5(pw + "{username}")}.</li>
+     * </ul>
+     *
+     * <p>Verification tries both, so neither client type breaks. Widening rather than narrowing:
+     * the stored secrets are still BCrypt, never the legacy at-rest form.
      */
     @Transactional
-    public void upgradePassword(String username, String rawPassword) {
-        String hash = passwordEncoder.encode(rawPassword);
-        upsertCredential(username, hash, "BCRYPT", true);
+    public void upgradePasswordDualTrack(String username, String presented) {
+        // The primitive problem: the browser posts hex_md5(pw + "{" + username + "}"), which is
+        // one-way. If presented is already a digest, the RAW password is simply not available in
+        // this process, so "BCrypt(raw)" cannot be computed for a browser login - the earlier
+        // version hashed the digest again and worse, stored BCrypt(legacyDigest(digest)) as the
+        // alternate, which no client could ever match.
+        //
+        // Corrected shape:
+        //   primary (BCRYPT)           = BCrypt(digest)      - what the legacy JSP sends
+        //   alternate (BCRYPT_PLAINTEXT)= BCrypt(raw)        - only when a raw client upgraded,
+        //                                                      i.e. when presented was NOT a digest
+        // Verification recomputes the digest for raw submissions (see matchesAnyTrack), so both
+        // client shapes authenticate against either storage form, and every stored secret is
+        // BCrypt - never the legacy at-rest form.
+        boolean presentedIsDigest = looksLikeLegacyDigest(presented);
+        String digest = presentedIsDigest ? presented : legacyDigest(presented, username);
+        upsertCredential(username, passwordEncoder.encode(digest), "BCRYPT", true);
+        if (presentedIsDigest) {
+            // Nothing more to store: the digest is all we were given.
+            clearAlternateCredential(username);
+        } else {
+            upsertAlternateCredential(username, passwordEncoder.encode(presented), "BCRYPT_PLAINTEXT");
+        }
+    }
+
+    /**
+     * True when the submitted value already has the legacy digest shape ({@code hex_md5}, 32 hex
+     * chars). Used only to decide <em>which</em> tracks can be computed - never to accept or reject
+     * a credential, so a false positive costs nothing beyond a missing alternate track.
+     */
+    public static boolean looksLikeLegacyDigest(String value) {
+        if (value == null || value.length() != 32) {
+            return false;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Drops a stale alternate hash when only the digest form is known. */
+    @Transactional
+    public void clearAlternateCredential(String username) {
+        try {
+            jdbc.update("update sso_user_credential set alternate_password_hash = null, "
+                    + "alternate_password_scheme = null, updated_at = now() where username = ?", username);
+        } catch (RuntimeException ex) {
+            // Column not migrated yet: harmless.
+        }
+    }
+
+    /** Secondary hash for the same account, kept beside the primary one. */
+    @Transactional
+    public void upsertAlternateCredential(String username, String hash, String scheme) {
+        try {
+            jdbc.update(
+                    "update sso_user_credential set alternate_password_hash = ?, "
+                            + "alternate_password_scheme = ?, updated_at = now() where username = ?",
+                    hash, scheme, username);
+        } catch (RuntimeException ex) {
+            // Column not migrated yet: the primary track still works, never fail the login.
+        }
     }
 
     @Transactional
@@ -162,7 +254,13 @@ public class LegacyUserRepository {
         }
     }
 
-    /** Extension-table write: records the last successful login without touching the legacy table. */
+    /**
+     * Extension-table write: records the last successful login without touching the legacy table.
+     *
+     * <p>{@code REQUIRES_NEW}: audit rows must survive a surrounding rollback. A failed login throws,
+     * and the platform would otherwise discard the very rows the lock policy counts.
+     */
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
     public void recordSuccessfulLogin(String username, String clientIp) {
         try {
             jdbc.update(
@@ -174,6 +272,7 @@ public class LegacyUserRepository {
     }
 
     /** Extension-table write: records a failed attempt for the modern lock policy. */
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
     public void recordFailedLogin(String username, String clientIp, String reason) {
         try {
             jdbc.update(
@@ -189,14 +288,78 @@ public class LegacyUserRepository {
      * without reading the legacy {@code is_password_invalid} columns.
      */
     public int countRecentFailures(String username) {
+        return countRecentFailures(username, null);
+    }
+
+    /**
+     * Failure count for the lock policy. {@code windowStart} lets the caller run the query over the
+     * plain lock window (default) or over the longer lock duration once a lock is in force.
+     *
+     * <p>P0-4: this method existed but was never called, so the configured {@code lock-threshold: 5}
+     * had no effect - eight wrong passwords in a row still let the ninth (correct) one in.
+     */
+    public int countRecentFailures(String username, java.time.Instant since) {
         try {
+            java.sql.Timestamp from = java.sql.Timestamp.from(
+                    since != null ? since : java.time.Instant.now().minus(props.getLegacy().getLockWindow()));
             Integer n = jdbc.queryForObject(
                     "select count(*) from sso_login_audit "
-                            + "where username = ? and event like 'LOGIN_FAILURE%' and occurred_at > now() - (? || ' seconds')::interval",
-                    Integer.class, username, String.valueOf(props.getLegacy().getLockWindow().toSeconds()));
+                            + "where username = ? and event like 'LOGIN_FAILURE%' and occurred_at > ?",
+                    Integer.class, username, from);
             return n == null ? 0 : n;
         } catch (RuntimeException ex) {
             return 0;
+        }
+    }
+
+    /**
+     * Failure count per source IP (P0-4).
+     *
+     * <p>Counting only by username lets an attacker enumerate accounts freely - each miss against a
+     * fresh username starts a fresh counter. The IP counter is the complementary half: one host
+     * guessing across many accounts is throttled even though no single account reaches its threshold.
+     */
+    public int countRecentFailuresFromIp(String clientIp, java.time.Instant since) {
+        if (clientIp == null || clientIp.isBlank()) {
+            return 0;
+        }
+        try {
+            java.sql.Timestamp from = java.sql.Timestamp.from(
+                    since != null ? since : java.time.Instant.now().minus(props.getLegacy().getLockWindow()));
+            Integer n = jdbc.queryForObject(
+                    "select count(*) from sso_login_audit "
+                            + "where client_ip = ? and event like 'LOGIN_FAILURE%' and occurred_at > ?",
+                    Integer.class, clientIp, from);
+            return n == null ? 0 : n;
+        } catch (RuntimeException ex) {
+            return 0;
+        }
+    }
+
+    /** Whether the account is currently inside a lock window (a distinct event, not a failure). */
+    public boolean isLockedOut(String username) {
+        try {
+            Integer n = jdbc.queryForObject(
+                    "select count(*) from sso_login_audit where username = ? and event = 'LOGIN_LOCKED' "
+                            + "and occurred_at > ?",
+                    Integer.class, username,
+                    java.sql.Timestamp.from(java.time.Instant.now().minus(props.getLegacy().getLockDuration())));
+            return n != null && n > 0;
+        } catch (RuntimeException ex) {
+            return false;
+        }
+    }
+
+    /** Records the moment the lock was applied, so the lock duration is measured from it. */
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
+    public void recordLockout(String username, String clientIp) {
+        try {
+            jdbc.update(
+                    "insert into sso_login_audit (username, event, client_ip, occurred_at) "
+                            + "values (?, 'LOGIN_LOCKED', ?, now())",
+                    username, clientIp);
+        } catch (RuntimeException ignored) {
+            // Audit must never break authentication.
         }
     }
 
@@ -300,6 +463,12 @@ public class LegacyUserRepository {
     }
 
     public record UserCredentialState(String username, String passwordHash, String passwordScheme,
-                                      boolean upgraded, java.time.Instant updatedAt) {
+                                      boolean upgraded, java.time.Instant updatedAt,
+                                      String alternatePasswordHash, String alternatePasswordScheme) {
+
+        /** True when a second (dual-track) hash exists for this account. */
+        public boolean hasAlternate() {
+            return alternatePasswordHash != null && !alternatePasswordHash.isBlank();
+        }
     }
 }

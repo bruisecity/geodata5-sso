@@ -30,6 +30,8 @@ import org.springframework.stereotype.Component;
 @Component
 public class CasServiceRegistry {
 
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(CasServiceRegistry.class);
+
     private final SsoProperties props;
     private final JdbcTemplate jdbc;
 
@@ -52,6 +54,13 @@ public class CasServiceRegistry {
             return false;
         }
         if (props.getCas().getServiceRegistryMode() == SsoProperties.ServiceRegistryMode.LENIENT) {
+            // Residual risk made visible: in LENIENT mode a service that is not in the registry is
+            // still allowed (historical reality of unregistered legacy apps), so the whitelist is
+            // only advisory. Log every such pass so an operator can see what is unregistered.
+            if (findMatching(service).isEmpty()) {
+                log.warn("LENIENT service-registry mode allowed an UNREGISTERED service: {} "
+                        + "(this is an open-redirect surface; register it and switch to STRICT)", service);
+            }
             return true;
         }
         return findMatching(service).map(RegisteredService::enabled).orElse(false);

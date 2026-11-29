@@ -5,8 +5,6 @@ import com.nimbusds.jose.jwk.RSAKey;
 import com.nimbusds.jose.jwk.source.ImmutableJWKSet;
 import com.nimbusds.jose.jwk.source.JWKSource;
 import com.nimbusds.jose.proc.SecurityContext;
-import java.security.KeyPair;
-import java.security.KeyPairGenerator;
 import java.security.interfaces.RSAPrivateKey;
 import java.security.interfaces.RSAPublicKey;
 import java.util.UUID;
@@ -49,10 +47,42 @@ public class AuthorizationServerConfig {
         return new JdbcRegisteredClientRepository(jdbc);
     }
 
+    /**
+     * Authorization store, with a Jackson 3 mapper that is allowed to deserialize our own principal.
+     *
+     * <p>Found while running the P0-1 HTTP test (quality review follow-up, 2026-11-29): the stock
+     * mapper builds its {@code JsonMapper} from {@code SecurityJacksonModules.getModules(classLoader)}
+     * only, so the polymorphic type validator is never told about the application's principal class.
+     * SAS persists the authenticated {@code Principal} inside the authorization attributes, so the
+     * code exchange died with
+     * {@code Could not resolve type id 'cn.geodata.sso.user.CasUserPrincipal' ... PolymorphicTypeValidator denied}
+     * - a 500 on {@code /oauth2/token} that the review never reached because it stopped at the earlier
+     * {@code user_code_value} SQL error.
+     *
+     * <p>{@code SecurityJacksonModules.getModules(loader, validatorBuilder)} lets each security module
+     * register its own whitelist entries into the builder; {@code cn.geodata.sso.} is added explicitly
+     * so the principal and its attribute map survive a round trip.
+     */
+    static tools.jackson.databind.json.JsonMapper authorizationJsonMapper() {
+        var validatorBuilder = tools.jackson.databind.jsontype.BasicPolymorphicTypeValidator.builder()
+                .allowIfSubType("cn.geodata.sso.")
+                .allowIfSubType("java.util.")
+                .allowIfSubType("java.lang.");
+        var modules = org.springframework.security.jackson.SecurityJacksonModules.getModules(
+                AuthorizationServerConfig.class.getClassLoader(), validatorBuilder);
+        return tools.jackson.databind.json.JsonMapper.builder()
+                .addModules(modules)
+                .polymorphicTypeValidator(validatorBuilder.build())
+                .build();
+    }
+
     @Bean
     public OAuth2AuthorizationService authorizationService(JdbcTemplate jdbc,
                                                            RegisteredClientRepository clients) {
-        return new JdbcOAuth2AuthorizationService(jdbc, clients);
+        JdbcOAuth2AuthorizationService service = new JdbcOAuth2AuthorizationService(jdbc, clients);
+        service.setAuthorizationRowMapper(new JdbcOAuth2AuthorizationService
+                .JsonMapperOAuth2AuthorizationRowMapper(clients, authorizationJsonMapper()));
+        return service;
     }
 
     @Bean
@@ -69,30 +99,33 @@ public class AuthorizationServerConfig {
     }
 
     /**
-     * RS256 signing key. Generated at startup for the skeleton: production must supply a stable,
-     * externally stored key, otherwise every restart invalidates all outstanding tokens and breaks
-     * the "issuer/JWKS is a contract" property from architecture 4.2.
+     * RS256 signing key, loaded from durable storage (P0-5 fix, quality review 2026-11-29).
+     *
+     * <p>The skeleton generated a fresh key pair with a random {@code kid} at each startup, so every
+     * restart invalidated all outstanding tokens and broke the "issuer/JWKS is a contract" property
+     * of architecture 4.2. {@link SigningKeyStore} now reads the key from a PKCS#8 PEM file
+     * ({@code sso.jwt.signing-key-path}) or from the {@code sso_signing_key} table, creating it once
+     * on first boot; the {@code kid} is a fingerprint of the public key, so it is stable even if the
+     * same material is re-imported.
+     *
+     * <p>Every active row that survived a rotation is published as well: tokens signed with the
+     * previous key keep verifying while the newest key signs.
      */
     @Bean
-    public JWKSource<SecurityContext> jwkSource() {
-        KeyPair keyPair = generateRsaKey();
-        RSAPublicKey publicKey = (RSAPublicKey) keyPair.getPublic();
-        RSAPrivateKey privateKey = (RSAPrivateKey) keyPair.getPrivate();
-        RSAKey rsaKey = new RSAKey.Builder(publicKey)
-                .privateKey(privateKey)
-                .keyID(UUID.randomUUID().toString())
-                .build();
-        return new ImmutableJWKSet<>(new JWKSet(rsaKey));
-    }
-
-    private static KeyPair generateRsaKey() {
-        try {
-            KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
-            generator.initialize(2048);
-            return generator.generateKeyPair();
-        } catch (Exception ex) {
-            throw new IllegalStateException("Unable to generate RSA key pair", ex);
+    public JWKSource<SecurityContext> jwkSource(SigningKeyStore keyStore) {
+        java.util.List<RSAKey> keys = new java.util.ArrayList<>();
+        java.util.List<SigningKeyStore.StoredKey> stored = keyStore.loadOrCreateKeys();
+        for (int i = 0; i < stored.size(); i++) {
+            SigningKeyStore.StoredKey k = stored.get(i);
+            RSAKey.Builder builder = new RSAKey.Builder((RSAPublicKey) k.keyPair().getPublic())
+                    .keyID(k.kid());
+            if (i == 0) {
+                // Only the newest key signs; the others are verification-only.
+                builder.privateKey((RSAPrivateKey) k.keyPair().getPrivate());
+            }
+            keys.add(builder.build());
         }
+        return new ImmutableJWKSet<>(new JWKSet(java.util.List.copyOf(keys)));
     }
 
     /** Exposes the configurer as a bean so the security chain can consume its endpoint matcher. */
@@ -109,6 +142,24 @@ public class AuthorizationServerConfig {
      * legacy ecosystem posts form-encoded credentials.
      */
     public static RegisteredClient buildClient(SsoProperties.Bootstrap.SeedClient seed) {
+        return buildClient(seed, null);
+    }
+
+    /**
+     * Same, but hashing the client secret with the application {@code PasswordEncoder}.
+     *
+     * <p>P0-2 fix (quality review 2026-11-29): the secret used to be stored as
+     * {@code {noop}<plaintext>}. Spring Authorization Server takes the {@code PasswordEncoder} bean
+     * from the context and uses it instead of its own delegating encoder; with the bare
+     * {@code BCryptPasswordEncoder} that bean used to be, a {@code {noop}} value could never match,
+     * so every confidential client got {@code 401 invalid_client} with a correct secret. Secrets are
+     * now stored as {@code {bcrypt}<hash>} and the encoder is delegating, so the prefix selects the
+     * right algorithm.
+     *
+     * <p>The two-argument overload exists so seeding and tests can share the exact same code path.
+     */
+    public static RegisteredClient buildClient(SsoProperties.Bootstrap.SeedClient seed,
+                                               org.springframework.security.crypto.password.PasswordEncoder encoder) {
         // Grant selection is driven by what the client actually is, not by "confidential vs public":
         // a service identity (no redirect URI, no interactive user) is client_credentials only.
         // Registering authorization_code for it trips RegisteredClient.Builder's invariant
@@ -123,7 +174,14 @@ public class AuthorizationServerConfig {
         if (seed.isPublicClient()) {
             b.clientAuthenticationMethod(ClientAuthenticationMethod.NONE);
         } else {
-            b.clientSecret("{noop}" + seed.getClientSecret())
+            String secret = seed.getClientSecret() == null ? "" : seed.getClientSecret();
+            // Delegating encoder writes "{bcrypt}" itself; a null encoder (unit tests that only
+            // build the object graph) still produces a valid prefixed value.
+            String encoded = encoder != null
+                    ? encoder.encode(secret)
+                    : org.springframework.security.crypto.factory.PasswordEncoderFactories
+                            .createDelegatingPasswordEncoder().encode(secret);
+            b.clientSecret(encoded)
                     .clientAuthenticationMethod(ClientAuthenticationMethod.CLIENT_SECRET_BASIC)
                     .clientAuthenticationMethod(ClientAuthenticationMethod.CLIENT_SECRET_POST);
         }

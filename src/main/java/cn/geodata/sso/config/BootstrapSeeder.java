@@ -5,6 +5,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.boot.ApplicationArguments;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClient;
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClientRepository;
@@ -33,17 +34,24 @@ public class BootstrapSeeder implements ApplicationRunner {
     private final SsoProperties props;
     private final RegisteredClientRepository clients;
     private final JdbcTemplate jdbc;
+    /** Legacy-table pool (external read-only MySQL in prod, primary H2 locally). */
+    private final JdbcTemplate legacyJdbc;
     private final LegacyUserRepository users;
     private final org.springframework.security.crypto.password.PasswordEncoder encoder;
+    private final LegacyDataSourceConfig.LegacyReadOnlyGuard legacyGuard;
 
     public BootstrapSeeder(SsoProperties props, RegisteredClientRepository clients, JdbcTemplate jdbc,
+                           @Qualifier(LegacyDataSourceConfig.LEGACY_JDBC_TEMPLATE) JdbcTemplate legacyJdbc,
                            LegacyUserRepository users,
-                           org.springframework.security.crypto.password.PasswordEncoder encoder) {
+                           org.springframework.security.crypto.password.PasswordEncoder encoder,
+                           LegacyDataSourceConfig.LegacyReadOnlyGuard legacyGuard) {
         this.props = props;
         this.clients = clients;
         this.jdbc = jdbc;
+        this.legacyJdbc = legacyJdbc;
         this.users = users;
         this.encoder = encoder;
+        this.legacyGuard = legacyGuard;
     }
 
     @Override
@@ -55,13 +63,27 @@ public class BootstrapSeeder implements ApplicationRunner {
         seedUsers();
     }
 
+    /**
+     * P0-6: seeding writes rows into {@code t_customer}, which in production is the shared legacy
+     * MySQL table. Previously the only thing standing between a seed run and the production legacy
+     * table was {@code bootstrap.seed: false} in the prod YAML - a configuration convention, not a
+     * guarantee. This guard makes it a code-level refusal: when a separate read-only legacy data
+     * source is configured, seeding cannot touch it, whatever the flags say.
+     */
+    private void assertLegacySeedSafe() {
+        legacyGuard.assertWritable("bootstrap seed of " + props.getLegacy().getTable());
+    }
+
     private void seedClients() {
         for (SsoProperties.Bootstrap.SeedClient seed : props.getBootstrap().getClients()) {
             if (clients.findByClientId(seed.getClientId()) != null) {
                 log.info("seed client already present: {}", seed.getClientId());
                 continue;
             }
-            RegisteredClient rc = AuthorizationServerConfig.buildClient(seed);
+            // P0-2: the secret is stored through the delegating encoder, i.e. "{bcrypt}<hash>".
+            // Storing "{noop]<plaintext>" only worked while the PasswordEncoder bean was absent;
+            // SAS picks that bean up and a bare BCrypt encoder then rejected a correct secret.
+            RegisteredClient rc = AuthorizationServerConfig.buildClient(seed, encoder);
             clients.save(rc);
             log.info("seeded OAuth client {} (public={}, redirectUris={})",
                     seed.getClientId(), seed.isPublicClient(), seed.getRedirectUris());
@@ -69,9 +91,12 @@ public class BootstrapSeeder implements ApplicationRunner {
     }
 
     private void seedUsers() {
+        assertLegacySeedSafe();
         for (SsoProperties.Bootstrap.SeedUser seed : props.getBootstrap().getUsers()) {
-            int existing = jdbc.queryForObject(
-                    "select count(*) from t_customer where username = ?", Integer.class, seed.getUsername());
+            int existing = legacyJdbc.queryForObject(
+                    "select count(*) from " + props.getLegacy().getTable() + " where "
+                            + props.getLegacy().getUsernameColumn() + " = ?",
+                    Integer.class, seed.getUsername());
             if (existing > 0) {
                 log.info("seed user already present: {}", seed.getUsername());
                 continue;
@@ -89,7 +114,7 @@ public class BootstrapSeeder implements ApplicationRunner {
                 legacyColumnValue = "";
             }
 
-            jdbc.update("insert into t_customer "
+            legacyJdbc.update("insert into " + props.getLegacy().getTable() + " "
                             + "(username, userid, real_name, work_for, email, mobile, created_from, enabled, password) "
                             + "values (?,?,?,?,?,?,?,?,?)",
                     seed.getUsername(), seed.getUserId(), seed.getRealName(), seed.getWorkFor(),

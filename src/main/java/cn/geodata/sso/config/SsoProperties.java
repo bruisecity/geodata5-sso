@@ -26,6 +26,7 @@ public class SsoProperties {
     private final Legacy legacy = new Legacy();
     private final Security security = new Security();
     private final Bootstrap bootstrap = new Bootstrap();
+    private final Jwt jwt = new Jwt();
 
     public String getIssuer() {
         return issuer;
@@ -51,6 +52,32 @@ public class SsoProperties {
         return bootstrap;
     }
 
+    public Jwt getJwt() {
+        return jwt;
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // JWT signing material (P0-5)
+    // ---------------------------------------------------------------------------------------
+    public static class Jwt {
+
+        /**
+         * Optional PKCS#8 PEM path. When set, the key is read from the file and the database table
+         * {@code sso_signing_key} is not used. Production should prefer this (mounted secret);
+         * the table is the zero-configuration default so local and single-node deployments also get
+         * a stable kid across restarts.
+         */
+        private String signingKeyPath = "";
+
+        public String getSigningKeyPath() {
+            return signingKeyPath;
+        }
+
+        public void setSigningKeyPath(String signingKeyPath) {
+            this.signingKeyPath = signingKeyPath;
+        }
+    }
+
     // ---------------------------------------------------------------------------------------
     // CAS compatibility layer
     // ---------------------------------------------------------------------------------------
@@ -71,10 +98,23 @@ public class SsoProperties {
         private String ticketCookieName = "CASTGC";
 
         /**
+         * P1-4: force the {@code Secure} flag on CASTGC/JSESSIONID. Production overlay sets true;
+         * locally it stays false so plain-HTTP smoke tests keep working. SameSite=Lax is always set.
+         */
+        private boolean cookieSecure = false;
+
+        /**
          * Section 5.2B: legacy ran an empty in-memory registry with a forced authorization check,
          * which would deny every service-bearing login. We refuse to copy that. Default is lenient.
          */
-        private ServiceRegistryMode serviceRegistryMode = ServiceRegistryMode.LENIENT;
+        /**
+         * P0-3 (quality review 2026-11-29): STRICT is now the default. LENIENT accepted *any*
+         * absolute URL, so the whitelist check - even when correctly ordered before ticket
+         * issuance - could not stop an open redirect: an attacker's domain passed simply because
+         * the mode was permissive. Registering the handful of real services is a one-off data task;
+         * leaving the door open by default is not.
+         */
+        private ServiceRegistryMode serviceRegistryMode = ServiceRegistryMode.STRICT;
 
         /** Legacy {@code Session} timeout was 60 minutes (web.xml) - independent of the TGT TTL. */
         private Duration sessionTimeout = Duration.ofMinutes(60);
@@ -110,6 +150,14 @@ public class SsoProperties {
 
         public void setTicketCookiePath(String ticketCookiePath) {
             this.ticketCookiePath = ticketCookiePath;
+        }
+
+        public boolean isCookieSecure() {
+            return cookieSecure;
+        }
+
+        public void setCookieSecure(boolean cookieSecure) {
+            this.cookieSecure = cookieSecure;
         }
 
         public String getTicketCookieName() {
@@ -324,6 +372,85 @@ public class SsoProperties {
         private Duration lockWindow = Duration.ofMinutes(30);
 
         private Duration lockDuration = Duration.ofMinutes(30);
+
+        /**
+         * P0-6: the read-only legacy user database. Empty URL means "not configured": local/dev
+         * falls back to the primary data source (where t_customer is a throwaway local table).
+         */
+        private LegacyDatasource datasource = new LegacyDatasource();
+
+        public LegacyDatasource getDatasource() {
+            return datasource;
+        }
+
+        public void setDatasource(LegacyDatasource datasource) {
+            this.datasource = datasource;
+        }
+
+        /** Connection settings for the external, read-only legacy store (MySQL in production). */
+        public static class LegacyDatasource {
+
+            /** e.g. {@code jdbc:mysql://legacy-host:3306/geockcest_prod?...}. Empty = not configured. */
+            private String url = "";
+
+            private String username = "";
+
+            private String password = "";
+
+            private String driverClassName = "com.mysql.cj.jdbc.Driver";
+
+            private final Hikari hikari = new Hikari();
+
+            public String getUrl() {
+                return url;
+            }
+
+            public void setUrl(String url) {
+                this.url = url;
+            }
+
+            public String getUsername() {
+                return username;
+            }
+
+            public void setUsername(String username) {
+                this.username = username;
+            }
+
+            public String getPassword() {
+                return password;
+            }
+
+            public void setPassword(String password) {
+                this.password = password;
+            }
+
+            public String getDriverClassName() {
+                return driverClassName;
+            }
+
+            public void setDriverClassName(String driverClassName) {
+                this.driverClassName = driverClassName;
+            }
+
+            public Hikari getHikari() {
+                return hikari;
+            }
+        }
+
+        /** Small pool: legacy lookups are single-row point reads on every login. */
+        public static class Hikari {
+
+            private int maximumPoolSize = 8;
+
+            public int getMaximumPoolSize() {
+                return maximumPoolSize;
+            }
+
+            public void setMaximumPoolSize(int maximumPoolSize) {
+                this.maximumPoolSize = maximumPoolSize;
+            }
+        }
 
         public boolean isEnabled() {
             return enabled;

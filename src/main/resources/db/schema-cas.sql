@@ -85,50 +85,19 @@ SELECT '^http://localhost:8080/.+$', '本地联调样例应用', true, false
 WHERE NOT EXISTS (SELECT 1 FROM cas_service_registry WHERE service_pattern = '^http://localhost:8080/.+$');
 
 -- -------------------------------------------------------------------------------------------
--- 3. Legacy user table (LOCAL PROFILE ONLY)
---
---    PRODUCTION NOTE: this table already exists in the shared MySQL database and the new
---    service connects to it READ-ONLY (strategy S1). It is created here solely so the local
---    profile is self-contained.
---
---    Types below are the REAL production DDL, obtained 2026-11-27 (T-18 closed), not guesses:
---      username varchar(120)   - NO unique index in production (uniqueness not guaranteed);
---                                 the legacy login SQL matched on username+enabled+created_from
---                                 and so does ours. Local H2 still needs a key for row identity,
---                                 hence the local-only surrogate below.
---      userid   varchar(36)    - unique index in production, "CAS" + digits.
---      password varchar(50)    - hex_md5(pw + "{username}") digest is 32 chars, fits;
---                                 BCrypt is 60 chars and does NOT fit -> BCrypt lives ONLY in
---                                 sso_user_credential, the legacy column is never rewritten.
---      created_from           - value set fixed at the 5 legacy values from source.
---      charset utf8 -> new store is utf8mb4, lossless direction.
---    Production scale reference: ~380k rows (AUTO_INCREMENT = 385417).
--- -------------------------------------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS t_customer (
-    -- local surrogate key; production has no primary key on username
-    username     varchar(120) NOT NULL PRIMARY KEY,
-    userid       varchar(36),
-    real_name    varchar(128),
-    work_for     varchar(255),
-    email        varchar(255),
-    mobile       varchar(64),
-    created_from varchar(32),
-    enabled      int NOT NULL DEFAULT 1,
-    -- legacy semantics: hex_md5(pw + braced username) stored as plain text, compared verbatim;
-    -- varchar(50) per production DDL - physically cannot hold BCrypt(60)
-    password     varchar(50)
-);
-
--- -------------------------------------------------------------------------------------------
 -- 4. Our credential sidecar: BCrypt hash + upgrade flag (5.7.3). The legacy column is never
 --    rewritten; this is where the "next login uses BCrypt" decision lives.
 -- -------------------------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS sso_user_credential (
-    username        varchar(64) NOT NULL PRIMARY KEY,
-    password_hash   varchar(100),
-    password_scheme varchar(32) NOT NULL DEFAULT 'BCRYPT',
-    upgraded        boolean NOT NULL DEFAULT false,
-    updated_at      timestamp with time zone DEFAULT now()
+    username                 varchar(64) NOT NULL PRIMARY KEY,
+    password_hash            varchar(100),
+    password_scheme          varchar(32) NOT NULL DEFAULT 'BCRYPT',
+    upgraded                 boolean NOT NULL DEFAULT false,
+    updated_at               timestamp with time zone DEFAULT now(),
+    -- dual-track upgrade: the primary hash covers the raw password, this one covers the legacy
+    -- MD5 digest the JSP still posts. Both are BCrypt; the legacy at-rest form is never rewritten.
+    alternate_password_hash  varchar(100),
+    alternate_password_scheme varchar(32)
 );
 
 -- -------------------------------------------------------------------------------------------

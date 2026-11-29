@@ -13,6 +13,7 @@ spring:
       schema-locations:
         - classpath:db/schema.sql
         - classpath:db/schema-cas.sql
+        - classpath:db/schema-local-legacy.sql
 server:
   port: 9000
   servlet:
@@ -23,13 +24,19 @@ server:
         name: JSESSIONID
 sso:
   issuer: http://localhost:9000
+  jwt:
+    # empty = persist keys in sso_signing_key (P0-5). Set a PEM path in prod to mount a secret instead.
+    signing-key-path: ""
   cas:
     mount-paths:
       - /cas
       - ""
     ticket-cookie-path: /
     ticket-cookie-name: CASTGC
-    service-registry-mode: LENIENT
+    # P0-3: STRICT by default. LENIENT accepts any absolute URL = open redirect; only use it as a
+    # documented compatibility escape hatch while the service inventory is incomplete.
+    service-registry-mode: STRICT
+    cookie-secure: false
     session-timeout: 60m
     service-ticket-ttl: 10s
     ticket-granting-ticket-max-lifetime: 8h
@@ -45,6 +52,12 @@ sso:
       ttl: 5m
   legacy:
     enabled: true
+    # P0-6: the legacy user table lives in a SECOND, read-only datasource. Empty url = no external
+    # legacy DB configured (local H2 fallback); seeding then refuses to write to t_customer.
+    datasource:
+      url: ""
+      username: ""
+      password: ""
     table: t_customer
     username-column: username
     password-column: password
@@ -70,7 +83,9 @@ sso:
     access-token-ttl: 15m
     refresh-token-ttl: 30d
   bootstrap:
-    seed: true
+    # P2-5: default off so a prod deployment can never seed demo users/secrets by accident.
+    # `local` profile turns it on for the self-contained demo.
+    seed: false
     clients:
       - client-id: demo-web
         client-secret: demo-web-secret
@@ -118,11 +133,27 @@ sso:
         created-from: LOCAL
         enabled: true
 management:
+  # P1-6: metrics is no longer exposed over HTTP at all; it moved behind a role-gated chain and,
+  # by default, only health/info stay public. Set management.endpoints.web.exposure.include=metrics
+  # plus a role-bearing principal when an internal scraper needs it.
   endpoints:
     web:
       exposure:
-        include: health,info,metrics
+        include: health,info
 logging:
   level:
     cn.geodata.sso: INFO
     org.springframework.security: INFO
+
+---
+# Local demo profile: everything the standalone skeleton needs to be walkable by hand.
+spring:
+  config:
+    activate:
+      on-profile: local
+sso:
+  bootstrap:
+    seed: true
+  cas:
+    login-page:
+      captcha-required: false

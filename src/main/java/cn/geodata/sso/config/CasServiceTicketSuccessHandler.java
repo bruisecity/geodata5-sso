@@ -1,8 +1,11 @@
 package cn.geodata.sso.config;
 
+import cn.geodata.sso.cas.protocol.CasFailureCode;
+import cn.geodata.sso.cas.protocol.CasResponseRenderer;
+import cn.geodata.sso.cas.service.CasServiceRegistry;
 import cn.geodata.sso.cas.ticket.CasTicket;
 import cn.geodata.sso.cas.ticket.CasTicketRegistry;
-import cn.geodata.sso.cas.web.CasEndpointController;
+import cn.geodata.sso.cas.web.CookieAttributes;
 import cn.geodata.sso.user.CasUserPrincipal;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -19,16 +22,28 @@ import org.springframework.stereotype.Component;
  *
  * <p>This handler exists because the legacy redirect targets are dynamic (the service URL comes
  * from the request), which the declarative {@code defaultSuccessUrl} cannot express.
+ *
+ * <p>P0-3 fix (quality review 2026-11-29): the handler used to sign a ticket for <em>any</em> service
+ * string. The successful-login POST was therefore the second (and worse) bypass of the registry -
+ * a cross-site form post or a crafted login URL could hand a valid ST for an arbitrary external
+ * domain to the attacker, in STRICT mode too. The registry check now precedes ticket issuance, and
+ * the response is the CAS {@code INVALID_SERVICE_NOT_AUTHORIZED} profile failure - not a redirect,
+ * which is what makes the difference between "reject" and "leak".
  */
 @Component
 public class CasServiceTicketSuccessHandler implements AuthenticationSuccessHandler {
 
     private final CasTicketRegistry tickets;
     private final SsoProperties props;
+    private final CasServiceRegistry services;
+    private final CasResponseRenderer renderer;
 
-    public CasServiceTicketSuccessHandler(CasTicketRegistry tickets, SsoProperties props) {
+    public CasServiceTicketSuccessHandler(CasTicketRegistry tickets, SsoProperties props,
+                                         CasServiceRegistry services, CasResponseRenderer renderer) {
         this.tickets = tickets;
         this.props = props;
+        this.services = services;
+        this.renderer = renderer;
     }
 
     @Override
@@ -48,8 +63,18 @@ public class CasServiceTicketSuccessHandler implements AuthenticationSuccessHand
             return;
         }
 
+        // P0-3: never issue a ticket for a service the registry did not authorize.
+        if (!isAuthorizedRedirect(service)) {
+            response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+            response.setContentType(CasResponseRenderer.FAILURE_CONTENT_TYPE);
+            response.getWriter().write(renderer.serviceValidationFailure(
+                    CasFailureCode.INVALID_SERVICE_NOT_AUTHORIZED,
+                    "Service [" + service + "] is not authorized"));
+            return;
+        }
+
         // Reuse the live TGT when the cookie is present, otherwise mint one and set the cookie.
-        String existing = readCookie(request);
+        String existing = CookieAttributes.read(request, props.getCas().getTicketCookieName());
         CasTicket tgt = existing == null ? null : tickets.touchTicketGrantingTicket(existing).orElse(null);
         if (tgt == null) {
             tgt = tickets.createTicketGrantingTicket(principal.getUsername(), principal.getAttributes());
@@ -60,16 +85,11 @@ public class CasServiceTicketSuccessHandler implements AuthenticationSuccessHand
         response.sendRedirect(appendTicket(service, st.getId()));
     }
 
-    private String readCookie(HttpServletRequest request) {
-        if (request.getCookies() == null) {
-            return null;
-        }
-        for (var c : request.getCookies()) {
-            if (props.getCas().getTicketCookieName().equals(c.getName())) {
-                return c.getValue();
-            }
-        }
-        return null;
+    /** Absolute http(s) URL <em>and</em> allowed by the registry. Fails closed. */
+    private boolean isAuthorizedRedirect(String service) {
+        String lower = service.toLowerCase();
+        boolean absolute = lower.startsWith("http://") || lower.startsWith("https://");
+        return absolute && !service.contains(" ") && services.isAllowed(service);
     }
 
     private void setCookie(HttpServletResponse response, HttpServletRequest request, String tgtId) {
@@ -78,12 +98,14 @@ public class CasServiceTicketSuccessHandler implements AuthenticationSuccessHand
         cookie.setPath(props.getCas().getTicketCookiePath() == null || props.getCas().getTicketCookiePath().isBlank()
                 ? "/" : props.getCas().getTicketCookiePath());
         cookie.setHttpOnly(true);
-        cookie.setSecure(request.isSecure());
+        // P1-4 fix: SameSite=Lax plus a production-forced Secure flag. Without SameSite, a cross-site
+        // POST could carry the session cookie along with the forged login (see SecurityConfig P1-3).
+        CookieAttributes.applySecurity(cookie, request, props);
         cookie.setMaxAge((int) props.getCas().getTicketGrantingTicketMaxLifetime().toSeconds());
         response.addCookie(cookie);
     }
 
-    /** Same rule as {@link CasEndpointController#appendQuery}: keep existing parameters intact. */
+    /** Same rule as {@link cn.geodata.sso.cas.web.CasEndpointController#appendQuery}: keep parameters. */
     static String appendTicket(String service, String st) {
         int hash = service.indexOf('#');
         String base = hash >= 0 ? service.substring(0, hash) : service;
