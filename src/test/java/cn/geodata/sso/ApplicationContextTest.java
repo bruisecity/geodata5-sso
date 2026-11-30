@@ -58,6 +58,19 @@ class ApplicationContextTest {
                 "public client must require PKCE (architecture 10.1)");
         assertEquals(true, spa.getClientAuthenticationMethods().stream()
                 .anyMatch(m -> m.getValue().equals("none")), "public client has no client secret");
+
+        // P1-7 (re-review 2026-11-30): docs/verification.md claimed this property was covered when
+        // no test existed for it. It is now a real assertion: the service-identity client speaks
+        // client_credentials only, so it must NOT be able to run the authorization_code grant
+        // (that path would put a human principal behind a machine credential).
+        var service = repo.findByClientId("demo-service");
+        assertNotNull(service, "demo-service must be seeded");
+        assertTrue(service.getAuthorizationGrantTypes().stream()
+                        .anyMatch(g -> g.getValue().equals("client_credentials")),
+                "demo-service must use client_credentials, got " + service.getAuthorizationGrantTypes());
+        assertEquals(false, service.getAuthorizationGrantTypes().stream()
+                        .anyMatch(g -> g.getValue().equals("authorization_code")),
+                "demo-service must NOT be granted authorization_code, got " + service.getAuthorizationGrantTypes());
     }
 
     @Test

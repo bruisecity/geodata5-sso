@@ -37,10 +37,21 @@ public class TestFixtures {
         return args -> {
             insertIfAbsent(legacyJdbc, props, "brute_target", "brute123", 1, "锁策略测试账号");
             insertIfAbsent(legacyJdbc, props, "disabled_user", "disabled123", 0, "禁用账号测试");
+            // A separate account for the exact-threshold test: it must never share a lock state with
+            // brute_target (a lock is sticky for lock-duration, so reuse would make the second test
+            // depend on the first one's leftovers).
+            insertIfAbsent(legacyJdbc, props, "lock_probe", "probe123", 1, "锁定阈值精确测试");
+            insertIfAbsent(legacyJdbc, props, "lock_probe2", "probe123", 1, "锁定触发测试");
             // brute_target starts on the modern path so the lock test is about the lock, not about
             // which password branch runs.
             if (users.findCredentialState("brute_target").isEmpty()) {
                 users.upsertCredential("brute_target", encoder.encode("brute123"), "BCRYPT", true);
+            }
+            if (users.findCredentialState("lock_probe").isEmpty()) {
+                users.upsertCredential("lock_probe", encoder.encode("probe123"), "BCRYPT", true);
+            }
+            if (users.findCredentialState("lock_probe2").isEmpty()) {
+                users.upsertCredential("lock_probe2", encoder.encode("probe123"), "BCRYPT", true);
             }
             // disabled_user deliberately has no BCrypt row: the refusal must come from enabled=0.
         };
