@@ -22,6 +22,11 @@ server:
       cookie:
         http-only: true
         name: JSESSIONID
+        # P2-1 (re-review 2026-11-30): JSESSIONID carried no SameSite while CASTGC did. The
+        # cross-site-login defence (P1-3) relies on both: SameSite=Lax is what stops a third-party
+        # page from driving a form POST with an existing session. Set here (not only in the prod
+        # overlay) so every profile behaves the same.
+        same-site: lax
 sso:
   issuer: http://localhost:9000
   jwt:
@@ -43,7 +48,13 @@ sso:
     ticket-granting-ticket-idle-timeout: 2h
     login-page:
       captcha-required: false
-      captcha-bypass-for-local-profile: true
+      # P0-4 (re-review 2026-11-30, second-order defect): this flag defaults to *on* in the base
+      # config, and CasCaptchaValidationFilter / the login page treat "bypass on" as "captcha not
+      # required at all". The prod overlay sets captcha-required: true but never mentioned the
+      # bypass, so production inherited bypass=true and the captcha was still not enforced - the
+      # exact defect P0-4 claimed to have fixed, only one config key further down. Bypass is now
+      # off by default and switched on only by the local profile (see the profile section below).
+      captcha-bypass-for-local-profile: false
       form-action: /login
     captcha:
       width: 100
@@ -157,3 +168,7 @@ sso:
   cas:
     login-page:
       captcha-required: false
+      # The ONLY profile allowed to auto-answer a captcha: a human demo cannot read a generated
+      # image reliably, and scripted smoke tests need a way through. Never enable this in prod -
+      # prod leaves it false (default) and must satisfy a real challenge.
+      captcha-bypass-for-local-profile: true

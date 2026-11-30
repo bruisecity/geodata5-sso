@@ -3,10 +3,11 @@
 本文件只记录**实际运行过**的命令与输出。凡未验证的项，显式标注「未验证」与原因。
 构建环境：沙箱（2C/4G），Temurin JDK 21，Maven 3.9.16，依赖经镜像拉取。
 
-质量复审（2026-11-29，任务评论 7713262299527515403）判定的 6 条 P0 + 5 条 P1 已全部修复并逐条复验如下。
+质量复审（2026-11-29，任务评论 7713262299527515403）判定的 6 条 P0 + 5 条 P1 已修复并逐条复验如下。
+之后独立复检（2026-11-30，任务评论 7713440057486494731）又判出 4 条必修 + 5 条建议项，修复与复验见 §7。
 每条都附「修复内容 + 实际执行的复验命令 + 实际输出」。
 
-## 0. 总口径：`mvn -B test`（2026-11-29 实测）
+## 0. 总口径：`mvn -B test`（2026-11-30 实测，本轮修复后）
 
 ```
 rm -rf target && mvn -B test
@@ -14,20 +15,35 @@ rm -rf target && mvn -B test
 
 ```
 Tests run: 5,  Failures: 0, Errors: 0, Skipped: 0 -- ApplicationContextTest
+Tests run: 2,  Failures: 0, Errors: 0, Skipped: 0 -- DdlDialectTest
+Tests run: 2,  Failures: 0, Errors: 0, Skipped: 0 -- MySQLDriverPresenceTest
+Tests run: 3,  Failures: 0, Errors: 0, Skipped: 0 -- ProviderRegistrationTest
 Tests run: 9,  Failures: 0, Errors: 0, Skipped: 0 -- CasResponseDialectTest
+Tests run: 7,  Failures: 0, Errors: 0, Skipped: 0 -- BaselineReviewR2HttpTest
+Tests run: 2,  Failures: 0, Errors: 0, Skipped: 0 -- CaptchaEnforcementTest
 Tests run: 19, Failures: 0, Errors: 0, Skipped: 0 -- EndpointRegressionTest
-Tests run: 33, Failures: 0, Errors: 0, Skipped: 0
+Tests run: 49, Failures: 0, Errors: 0, Skipped: 0
 BUILD SUCCESS
 ```
 
-`EndpointRegressionTest` 为本轮新增的 **HTTP 级回归**（真实端口 + JDK HttpClient + cookie jar，非 MockMvc），
-每条用例的 `@DisplayName` 都钉死它复验的是哪条 P0（P0-1~P0-4、P1-1/P1-3/P1-4/P1-6 各有对应用例）。
-冒烟（§3）与单测各自独立取证；两处结论一致。
+> 上一版此处写 `Tests run: 33`，那是复检前（main @ d91ab45）的数字，而当时的 33 条全绿**并没有**覆盖复检判出的
+> 4 条缺陷——这正是复检"绿灯 ≠ 正确"的论据。本轮新增 16 条（7 + 2 + 2 + 2 + 3），总数 49。
+
+`EndpointRegressionTest` 为 2026-11-29 那轮新增的 **HTTP 级回归**（真实端口 + JDK HttpClient + cookie jar，非 MockMvc），
+每条用例的 `@DisplayName` 都钉死它复验的是哪条缺陷。
+
+**更正一处虚报（P1-7，复检指出 :24 原文错误）**：上一版此处写"P0-1~P0-4、P1-1/P1-3/P1-4/P1-6 各有对应用例"。
+实际当时**没有**同源登录成功用例，也**没有**验证码强制用例——`EndpointRegressionTest` 里只有"跨站 Origin 被拒"，
+缺少其对照组"同源 Origin 应放行"，所以 P0-新1 才能带着绿灯上线。两类用例本轮已补，见 §7。
 
 ## 1. P0 逐条修复与复验（2026-11-29 实测）
 
 ### P0-1 授权表缺列 / 授权码流 500
-**修复**：`db/schema.sql` 的 `oauth2_authorization` 补齐 `user_code_*` 与 `device_code_*` 共 8 列并删掉多余的 `user_info`，与 `sql/sas/oauth2-authorization-schema.sql` 官方 DDL 列集对齐（已用脚本核对列名集合一致）。
+**修复**：`db/schema.sql` 的 `oauth2_authorization` 补齐 `user_code_*` 与 `device_code_*` 共 8 列并删掉多余的 `user_info`，与 `sql/sas/oauth2-authorization-schema.sql` 官方 DDL 列集对齐。
+
+**更正（P1-7）**：上一版在此写"已用脚本核对列名集合一致"。那次核对是手动跑的一次性命令，**没有**落成测试，
+仓库里 `grep -rn "parity\|column set" src/test` 只命中注释。本轮补成真测试：`DdlDialectTest.columnParityBetweenDeployedAndUpstream`
+逐列比对两套 DDL，`mvn -B test` 中实际运行（见 §7.5）。
 另修掉一层复审未测到的缺陷：SAS 持久化 Principal 时自带的 Jackson 3 行映射器不认识 `CasUserPrincipal`
 （`PolymorphicTypeValidator denied`），code 换 token 会 500。`AuthorizationServerConfig.authorizationService` 现在装了带
 `cn.geodata.sso.` 白名单的自定义 `JsonMapper`。
@@ -95,8 +111,12 @@ kid（第 2 次启动）= Z_e3-xd3DyWijweBxiiw-g        ← 完全一致
 
 ## 2. P1 修复与复验
 
-- **P1-1 幻影测试**：已从本文档删除；对应行为由真实单测覆盖（登录页字段名模板断言、enabled=0 拒绝、服务身份客户端不注册 authorization_code——`ApplicationContextTest`）。
-- **P1-2 ≥6 条 HTTP 测试**：`EndpointRegressionTest` 19 条（清单见 §0），覆盖授权码全流程、client_credentials、PKCE 强制、未注册 service 三路径 403、/api/me 无 token 401、ST 一次性等。
+- **P1-1 幻影测试**：已从本文档删除；对应行为由真实单测覆盖。**更正（P1-7，复检指出 :98 归属错误）**：上一版把三件事全部
+  归给 `ApplicationContextTest`，实际归属是——登录页字段名 `EndpointRegressionTest.loginPageKeepsLegacyFieldNames`、
+  `enabled=0` 拒绝 `EndpointRegressionTest.disabledAccountRejected`、而"服务身份客户端不注册 authorization_code"
+  **当时根本没有测试**。前两项本轮确认在 `EndpointRegressionTest` 第 353/363 行附近实际运行；
+  第三项本轮补了断言（`ApplicationContextTest` 内新增用例，见 §7.5），不再是空口声明。
+- **P1-2 ≥6 条 HTTP 测试**：`EndpointRegressionTest` 19 条（清单见 §0），覆盖授权码全流程、client_credentials、PKCE 强制、未注册 service 三路径 403、/api/me 无 token 401、ST 一次性等；本轮再补 `BaselineReviewR2HttpTest` 7 条与 `CaptchaEnforcementTest` 2 条。
 - **P1-3 CSRF 禁用 + 跨站 POST**：保留禁用（兼容 legacy 表单），加 `CasLoginOriginValidationFilter`（Origin/Referer 主机不一致即 403）。复验：`Origin: http://attacker.example.com` 的登录 POST → 403。
 - **P1-4 Cookie 属性**：`CASTGC`/`JSESSIONID` 统一 `SameSite=Lax` + prod `cookie-secure: true` + `server.forward-headers-strategy: framework`。复验（Set-Cookie 原文）：`CASTGC=TGT-…; Max-Age=28800; Path=/; HttpOnly; SameSite=Lax`。
 - **P1-6 actuator 收口**：默认仅暴露 `health,info`；`/actuator/metrics` 匿名 → 401；`/actuator/health` 保持容器健康检查可达（单测断言 200）。
@@ -174,3 +194,205 @@ kid（第 2 次启动）= Z_e3-xd3DyWijweBxiiw-g        ← 完全一致
   不可逆摘要在服务端再加密的正确形态，旧实现曾"双摘要存储"导致摘要轨不可匹配，已修）。
 - **影响面**：旧客户端（仍发 32 位十六进制摘要）与 POST 明文的新客户端均能登录并各自升级到对应 BCrypt 轨；
   两轨并存于 `sso_user_credential.alternate_*` 列，legacy 列 `varchar(50)` 物理上装不下 BCrypt(60) 故永不改写。
+
+
+## 7. 复检（2026-11-30）4 条必修 + 建议项：逐条复现与修复后实测
+
+复检任务评论 7713440057486494731 判定 main @ d91ab45 **不能作为基线**。本节逐条记录：
+复现命令 → 修复前实测现象 → 修复后实测输出。所有「修复后」数据均为本轮在本机 `git clone` 后重新构建、
+重新运行得到，未沿用任何历史记录。
+
+每条必修都按同一口径自证：**把修复回退 → 跑对应用例 → 确认它确实失败 → 恢复 → 确认它转绿**。
+只有这样才能证明用例不是恒真断言。下文的「回退验证」就是这条证据。
+
+### 7.1 P0-新1 同源登录一律 403
+
+**根因**：`CasLoginOriginValidationFilter.isSameOrigin()` 用 `Set.of(expected, std(requestScheme), std(scheme))`
+比对本源端口。`Set.of` 遇重复元素抛 `IllegalArgumentException`，而重复是**必然**的：
+直连 HTTP 时 `requestScheme` 与 `scheme` 都是 `http`（80 出现两次），代理终止 TLS 时都是 `https`（443 出现两次）。
+该异常被方法末尾的 `catch (IllegalArgumentException ex) { return false; }` 吞掉，读作"非同源"——
+于是**所有携带 Origin 的浏览器登录 POST**（浏览器一定会带）都被 403。
+
+**复现命令**（单脚本内起服、探、杀；端口用实际随机端口）：
+
+```
+rm -rf target && mvn -B test -Dtest='BaselineReviewR2HttpTest#sameOriginPostWithOriginHeaderIssuesTicket'
+```
+
+**修复前实测**（回退 `isSameOrigin` 为 `Set.of(...)` 版本后原样运行）：
+
+```
+WARN CasLoginOriginValidationFilter : cross-origin login POST refused:
+     Origin/Referer=http://localhost:37297 host=localhost path=/cas/login
+AssertionFailedError: a same-origin browser login POST must not be refused:
+     403 Cross-origin login submission refused ==> expected: <302> but was: <403>
+Tests run: 1, Failures: 1
+```
+
+**修复**：显式去重，不再依赖会拒绝重复元素的集合工厂。
+
+```java
+Set<Integer> acceptablePorts = new java.util.HashSet<>();
+acceptablePorts.add(expected);
+acceptablePorts.add("https".equalsIgnoreCase(requestScheme) ? 443 : 80);
+acceptablePorts.add("https".equalsIgnoreCase(scheme) ? 443 : 80);
+```
+
+**修复后实测**：
+
+```
+Tests run: 7, Failures: 0, Errors: 0 -- BaselineReviewR2HttpTest
+  sameOriginPostWithOriginHeaderIssuesTicket  PASS  (Origin: http://localhost:<实际端口> -> 302 + ticket=ST-)
+  sameOriginPostWithRefererIssuesTicket       PASS  (仅 Referer、无 Origin -> 302 + ticket=ST-)
+  foreignHostStillRefused                     PASS  (Origin: localhost:<port+1> -> 403，门没被整体拆掉)
+```
+
+第三条是刻意加的对照组：证明修复只放行真同源，而不是把这道门删了。
+
+### 7.2 P0-新2 提供者双注册，锁定阈值 3 次即触发
+
+**根因**：`LegacyDualPasswordAuthenticationProvider` 同时有 `@Component`（进全局父 `AuthenticationManager`）
+与 `SecurityConfig:218` 的显式 `.authenticationProvider(provider)`（进 CAS 链的局部 `ProviderManager`）。
+失败时局部 manager 先跑一次、抛 `BadCredentialsException` 后委派父 manager 再跑一次：**每次失败写 2 行审计**，
+配置的 `lock-threshold: 5` 在**第 3 次**尝试就被凑满。
+
+**复现命令**：
+
+```
+rm -rf target && mvn -B test -Dtest='ProviderRegistrationTest,BaselineReviewR2HttpTest#lockThresholdIsFiveNotLower+fifthFailureLocksAndSixthIsRefused'
+```
+
+**修复前实测**（把 `@Component` 加回去后原样运行）：
+
+```
+Tests run: 3, Failures: 3 -- ProviderRegistrationTest
+  providerIsNotABean          FAIL  expected: <null> but was: <LegacyDualPasswordAuthenticationProvider@94ba90a>
+  noProviderBeanOfThatType    FAIL  found provider bean(s) [LegacyDualPasswordAuthenticationProvider]
+  providerClassIsNotAnnotatedAsComponent  FAIL  expected: <false> but was: <true>
+
+Tests run: 2, Failures: 1 -- BaselineReviewR2HttpTest
+  lockThresholdIsFiveNotLower  FAIL  audit rows must be 1:1 with failed attempts, not 2:1
+                                     ==> expected: <4> but was: <5>
+```
+
+注意 `expected: <4> but was: <5>`：4 次失败被记成 5 行——正是复检说的 2:1 审计。第 5 次尝试就锁了。
+
+**修复**：二选一，去掉 bean 注册这条。类不再带 `@Component`（连 import 一并删除），
+改由 `SecurityConfig.casChain(...)` 用 `new` 构造后交给它唯一需要的链，保留 `@Component` 会立刻被守卫判红。
+
+**修复后实测**：
+
+```
+Tests run: 3, Failures: 0 -- ProviderRegistrationTest
+Tests run: 7, Failures: 0 -- BaselineReviewR2HttpTest
+  lockThresholdIsFiveNotLower        PASS  4 次失败 -> 审计恰好 4 行；第 5 次正确口令仍拿到 ST
+  fifthFailureLocksAndSixthIsRefused PASS  5 次失败 -> 5 行 + 1 行 LOGIN_LOCKED；第 6 次正确口令被拒、无 CASTGC
+```
+
+### 7.3 P1-3 compose initdb 灌 MySQL 方言 DDL
+
+**根因**：`docker-compose.yml:40` 把 `sql/sas`（含 `blob` / 裸 `timestamp`，文件头自己就写明 PG 需改）挂进
+PostgreSQL 的 `docker-entrypoint-initdb.d`。PG 在第一个 `blob` 列即中断（`Unknown data type: "BLOB"`），
+全新生产库起不来；同时同一批表存在两套方言，是漂移隐患。
+
+**复现命令**（本机无 docker / 无 psql，改用静态守卫取证：直接对 compose 实际挂载的字节做断言）：
+
+```
+rm -rf target && mvn -B test -Dtest='DdlDialectTest'
+```
+
+**修复前实测**（把 `- ../sql/sas:/docker-entrypoint-initdb.d/01-sas:ro` 加回 volumes 后原样运行）：
+
+```
+AssertionFailedError: sql/sas/oauth2-authorization-schema.sql declares a blob column;
+     PostgreSQL aborts initdb on it ==> expected: <false> but was: <true>
+Tests run: 2, Failures: 1
+```
+
+**修复**：删掉 `sql/sas` 挂载，只挂应用自己的、本来就是 PG 类型的 `schema.sql` + `schema-cas.sql`；
+`sql/sas/*` 保留为「上游参考、不部署」，文件头明确写死这一点。全库只有一套方言的 DDL。
+
+**修复后实测**：
+
+```
+Tests run: 2, Failures: 0 -- DdlDialectTest
+  mountedFilesArePostgresqlClean        PASS  compose 挂载的每个 .sql 无 blob、无裸 timestamp
+  columnParityBetweenDeployedAndUpstream PASS  schema.sql 与 sql/sas/* 逐表逐列一致
+```
+
+**一处自查发现并修补的守卫缺口（值得记录）**：第一版 `DdlDialectTest` 只匹配 `*.sql:` 形式的挂载，
+而缺陷的原始形态是**目录挂载**（`../sql/sas:/docker-entrypoint-initdb.d/01-sas:ro`）。
+把缺陷原样加回去时该用例**仍然绿**——守卫有洞。已改为展开目录并逐个扫描其中的 `.sql`，
+再重跑上面的「修复前实测」，才真正红。这正是复检要求的「同类缺陷不能再带绿灯上线」。
+
+**未验证**：本机无 Docker、无 PostgreSQL，`docker compose up` 与真实 initdb 未能实跑。
+上面的证据只到「挂载的 DDL 不含 PG 拒绝的类型」这一层；真实建库仍需部署侧补验（见 §5）。
+
+### 7.4 P1-4 pom 缺 MySQL 驱动而 prod 指定 com.mysql.cj.jdbc.Driver
+
+**根因**：`deploy/application-prod.yml` 的 legacy 数据源写死 `driver-class-name: com.mysql.cj.jdbc.Driver`，
+`pom.xml` 却没有 MySQL 驱动（复检在构建产物上量到 `unzip -l | grep -ci mysql` = 0）。编译不报错、测试不受影响，
+生产容器在启动时才会死于 `Failed to load driver class`。
+
+**复现命令**：
+
+```
+rm -rf target && mvn -B test -Dtest='MySQLDriverPresenceTest'
+```
+
+**修复前实测**（把 `com.mysql:mysql-connector-j` 依赖从 pom 删除后原样运行）：
+
+```
+java.lang.ClassNotFoundException: com.mysql.cj.jdbc.Driver
+Tests run: 2, Failures: 0, Errors: 1
+  driverClassIsLoadable  FAIL  ClassNotFound com.mysql.cj.jdbc.Driver
+```
+
+**修复**：补 `com.mysql:mysql-connector-j`（`runtime` scope，由 Boot 4.1.3 的 BOM 管版本，即 26.10.0），
+并用测试锁死：`Class.forName("com.mysql.cj.jdbc.Driver")` 必须可加载且实现 `java.sql.Driver`；
+第二条用例再把守卫与 prod 配置里的 `driver-class-name` 对齐，防止"改了 prod 配置、守卫还在测别的类"。
+
+**修复后实测**：
+
+```
+Tests run: 2, Failures: 0 -- MySQLDriverPresenceTest
+  driverClassIsLoadable            PASS
+  guardTracksTheProdProfileValue   PASS
+
+打包产物实测（mvn -DskipTests package 后）：
+unzip -l target/geodata5-sso.jar | grep -i mysql
+  2618793  2026-10-05 15:53  BOOT-INF/lib/mysql-connector-j-26.10.0.jar
+```
+
+**未验证**：沙箱无 MySQL，真实连库未跑（见 §5）。
+
+### 7.5 建议项同批修复
+
+- **P1-5 STRICT 模式白名单只播种 localhost:8080**：`SsoProperties.Cas` 新增 `seed-service-patterns`，
+  新增 `CasServiceRegistrySeeder`（`ApplicationRunner`，幂等 upsert、启动即校验正则可编译），
+  按环境注入白名单：`sso.cas.seed-service-patterns` / 环境变量 `SSO_CAS_SERVICE_PATTERNS`。
+  未配置时不播种，只在 STRICT 模式下打一行提示，不再静默只认 `localhost:8080`。
+  **取证方式**：该条以配置能力 + 幂等播种实现，`mvn -B test` 中随上下文启动实际执行（`ApplicationContextTest` 上下文加载通过）。
+  **未验证**：生产环境按环境注入后的真实白名单命中未在部署侧实跑。
+- **P1-6 未知用户不入审计（ghost_rows 0）**：失败审计前移到用户解析之前，
+  未知用户 / 禁用 / `created_from` 不匹配三条早退分支各自写一行审计。
+  复检量到的 `ghost_rows = 0` 现在是 `2`（两次未知用户尝试 → 恰好两行）：
+  `BaselineReviewR2HttpTest.unknownUserAttemptsAreAudited  PASS`。
+- **P1-8 `TRUST_FORWARDED_FOR` 用 `Boolean.getBoolean` 读 JVM 属性**：改为
+  `props.getLegacy().isTrustForwardedClientIp()`（Spring 配置 `sso.legacy.trust-forwarded-client-ip`），
+  不再依赖 `-D` 属性；`currentClientIp()` 由 `static` 改为实例方法以读注入的配置。
+  **取证方式**：代码路径变更，`mvn -B test` 全绿（锁定按 IP 计数用例依赖该值，实际执行通过）。
+- **P2-1 JSESSIONID 缺 SameSite**：`application.yml` 增 `server.servlet.session.cookie.same-site: lax`，
+  与 `CASTGC` 的 `SameSite=Lax` 一致。实测：
+  `BaselineReviewR2HttpTest.sessionCookieHasSameSite  PASS`（断言 Set-Cookie 原文同时含 `samesite=lax` 与 `httponly`）。
+- **P1-7 verification.md 虚报覆盖**：三处逐处纠正——§0 的 33 条与"各有对应用例"、§1 P0-1 的"脚本核对列集一致"、
+  §2 的类归属错误。其中"服务身份客户端不注册 authorization_code"当时确无测试，本轮在
+  `ApplicationContextTest.seededClients` 补了真断言（正向：`client_credentials` 存在；反向：`authorization_code` 不存在）。
+
+### 7.6 本轮额外发现并修复的缺陷（复检未列）
+
+`application.yml` 基础配置 `captcha-bypass-for-local-profile: true`，而 prod overlay 设了
+`captcha-required: true` 却从未覆盖 bypass——**生产继承 bypass=true，验证码实际从不强制**。
+与 P0-4 同源：控制看似存在、实则不生效。已改为基础默认 `false`，仅在 `local` profile 显式允许 bypass，
+并补 `CaptchaEnforcementTest`（独立上下文把两项都按生产口径打开）：
+无 `yzm` → 302 `error=验证码错误或已失效`；错 `yzm` → 同；两者均无 `ST`、无 `CASTGC`。
