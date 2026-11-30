@@ -80,6 +80,23 @@
       <scope>runtime</scope>
     </dependency>
 
+    <!--
+      P1-4 (re-review 2026-11-30): the production legacy data source pins
+      `driver-class-name: com.mysql.cj.jdbc.Driver` (deploy/application-prod.yml), but no MySQL
+      driver was on the classpath: `unzip -l target/geodata5-sso.jar | grep -ci mysql` returned 0.
+      HikariCP fails at pool creation with "Failed to load driver class com.mysql.cj.jdbc.Driver",
+      so the legacy datasource - and therefore the whole application - could not start in prod.
+      The local H2 profile hid it completely. Runtime scope is enough: nothing references the
+      driver types directly, the class is loaded by name.
+      Guard: MySQLDriverPresenceTest asserts Class.forName(...) resolves, so this can never regress
+      silently again.
+    -->
+    <dependency>
+      <groupId>com.mysql</groupId>
+      <artifactId>mysql-connector-j</artifactId>
+      <scope>runtime</scope>
+    </dependency>
+
     <!-- local profile database -->
     <dependency>
       <groupId>com.h2database</groupId>

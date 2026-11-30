@@ -33,13 +33,27 @@ services:
       POSTGRES_PASSWORD: ${PG_PASSWORD:?set in .env}
     volumes:
       - pgdata:/var/lib/postgresql/data
-      # first-boot: apply ONLY our own tables (sql/sas + schema.sql + schema-cas.sql).
+      # First boot: apply ONLY our own tables, and ONLY in PostgreSQL dialect.
+      #
+      # P1-3 (re-review 2026-11-30): this used to mount ../sql/sas as well. Those files are the
+      # stock Spring Authorization Server DDL in MYSQL types (`blob`, `timestamp` for instant
+      # columns) and their own header says "if using PostgreSQL, change blob to text / timestamp
+      # to timestamptz". Loading them into initdb aborted the entrypoint ("Unknown data type
+      # BLOB") so a brand-new production database never came up. Two dialects of the same three
+      # tables were also a drift hazard.
+      #
+      # Now exactly one dialect is deployed: src/main/resources/db/schema.sql already declares the
+      # same three tables in PostgreSQL types (bytea / timestamp with time zone) and is idempotent
+      # (CREATE TABLE IF NOT EXISTS), so it is the single source of truth for initdb.
+      # sql/sas stays in the repo as the upstream MySQL-flavoured reference only; nothing mounts it
+      # into a PostgreSQL container, and DdlDialectTest asserts the two column sets stay identical
+      # and that every file compose mounts is PostgreSQL-clean.
+      #
       # P0-6: schema-cas.sql used to carry `CREATE TABLE t_customer`, which meant production
       # PostgreSQL grew a fake legacy table. t_customer now lives in schema-local-legacy.sql and
       # is applied by the local/test profile only - never here. The real legacy table is in MySQL.
-      - ../sql/sas:/docker-entrypoint-initdb.d/01-sas:ro
-      - ../src/main/resources/db/schema.sql:/docker-entrypoint-initdb.d/02-schema.sql:ro
-      - ../src/main/resources/db/schema-cas.sql:/docker-entrypoint-initdb.d/03-cas.sql:ro
+      - ../src/main/resources/db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - ../src/main/resources/db/schema-cas.sql:/docker-entrypoint-initdb.d/02-cas.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${PG_USER:-sso} -d sso"]
       interval: 5s

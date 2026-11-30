@@ -1,18 +1,23 @@
 -- ==============================================================================================
 -- geodata5-sso - core schema (Spring Authorization Server tables)
 --
--- These three tables are the official Spring Authorization Server 7.1.3 DDL, copied verbatim
--- from the jar. The canonical copy is sql/sas/oauth2-authorization-schema.sql (MySQL types);
--- this file is the PostgreSQL-adjusted twin: every blob column is bytea and every timestamp is
--- timestamp with time zone, so stored instants stay exact.
+-- These three tables are the official Spring Authorization Server 7.1.3 DDL, translated to
+-- PostgreSQL types. sql/sas/* holds the same three tables in the upstream MySQL spelling
+-- (blob / timestamp) and is kept as reference material only - it is NOT deployed anywhere, see
+-- deploy/docker-compose.yml for why.
 --
 -- P0-1 fix (quality review 2026-11-29): the oauth2_authorization table used to be missing the
 -- user_code_* and device_code_* column groups (8 columns total) while carrying a user_info
 -- column SAS 7.1.3 does not know. JdbcOAuth2AuthorizationService builds a fixed select list that
 -- includes all of them, so any authorization-code exchange failed with BadSqlGrammarException
 -- ("Column user_code_value not found") -> HTTP 500 on GET /oauth2/authorize. The column set below
--- matches the official DDL exactly, minus the MySQL/Postgres type difference. Keep this file and
--- sql/sas/* in lockstep: a test asserts both declare the same column set.
+-- matches the official DDL exactly, minus the MySQL/Postgres type difference.
+--
+-- P1-7 (re-review 2026-11-30): the paragraph that used to be here claimed "a test asserts both
+-- declare the same column set". That test did not exist - `grep -rn "parity|column set" src/test`
+-- hit two comments and nothing else. The claim is now true instead of deleted: DdlDialectTest
+-- compares the column lists of this file against sql/sas/* column by column, and separately
+-- asserts that everything deploy/docker-compose.yml mounts is PostgreSQL-typed.
 --
 -- NOTE: this file is executed by Spring's ScriptUtils. Only "--" line comments are safe here;
 -- do not put a block-comment opener in any comment text, it is parsed as a real comment start.

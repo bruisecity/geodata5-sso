@@ -1,11 +1,12 @@
 /*
-IMPORTANT:
-    If using PostgreSQL:
-        - update ALL columns defined with 'blob' to 'text', as PostgreSQL does not support the 'blob' data type.
-        - update ALL columns defined with 'timestamp' to 'timestamptz', to ensure that time instants are stored accurately.
-    If using MySQL:
-        - add 'preserveInstants=true&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true' to JDBC connection URL
-          to ensure that time instants are stored accurately. See https://dev.mysql.com/doc/connector-j/en/connector-j-time-instants.html
+UPSTREAM REFERENCE ONLY - NOT DEPLOYED.
+
+This is the stock Spring Authorization Server 7.1.3 DDL in MySQL types. Its own header says what a
+PostgreSQL deployment has to change (blob -> text/bytea, timestamp -> timestamptz), which is exactly
+why it must never be loaded into a PostgreSQL initdb: it aborts on the first blob column (P1-3,
+re-review 2026-11-30). The deployed copy is src/main/resources/db/schema.sql, already in PostgreSQL
+types; deploy/docker-compose.yml mounts that one and nothing else. Column parity between the two is
+enforced by DdlDialectTest, so this file cannot silently drift from what is actually deployed.
 */
 CREATE TABLE oauth2_authorization (
     id varchar(100) NOT NULL,
