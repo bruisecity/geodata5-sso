@@ -116,6 +116,25 @@ public class SsoProperties {
          */
         private ServiceRegistryMode serviceRegistryMode = ServiceRegistryMode.STRICT;
 
+        /**
+         * P1-5 (re-review 2026-11-30): service patterns to register on startup, in addition to
+         * rows already present in {@code cas_service_registry}.
+         *
+         * <p>The problem this closes: STRICT mode only admits services that exist in the table,
+         * and the only seeded row was {@code ^http://localhost:8080/.+$}. With prod on STRICT
+         * (which it must be - see P0-3), every real business system's {@code service} parameter
+         * was answered 403, so "allow-list moved ahead of authentication" had degenerated into
+         * "deny everyone". Registration was a manual SQL task with no way to set it from the
+         * deployment configuration.
+         *
+         * <p>An operator now declares the environment's services in configuration, e.g.
+         * {@code SSO_CAS_SERVICE_PATTERNS='^https://gis.geodata.cn/.+,^https://report.geodata.cn/.+'}
+         * (YAML list form: one regex per entry), and they are inserted idempotently at startup.
+         * This mechanism never deletes rows: removing a pattern from config does not silently
+         * break a running integration - retire it with SQL instead.
+         */
+        private List<String> seedServicePatterns = new ArrayList<>();
+
         /** Legacy {@code Session} timeout was 60 minutes (web.xml) - independent of the TGT TTL. */
         private Duration sessionTimeout = Duration.ofMinutes(60);
 
@@ -138,6 +157,14 @@ public class SsoProperties {
 
         public List<String> getMountPaths() {
             return mountPaths;
+        }
+
+        public List<String> getSeedServicePatterns() {
+            return seedServicePatterns;
+        }
+
+        public void setSeedServicePatterns(List<String> seedServicePatterns) {
+            this.seedServicePatterns = seedServicePatterns;
         }
 
         public void setMountPaths(List<String> mountPaths) {
@@ -374,6 +401,21 @@ public class SsoProperties {
         private Duration lockDuration = Duration.ofMinutes(30);
 
         /**
+         * P1-8 (re-review 2026-11-30): whether the client IP is taken from {@code X-Forwarded-For}.
+         *
+         * <p>Off by default: the header is client-supplied, so trusting it unconditionally would let
+         * an attacker reset the per-IP lock counter by rotating the header value. Turn it on only
+         * when a trusted reverse proxy terminates the connection <em>and</em> overwrites the header.
+         *
+         * <p>This used to be read with {@code Boolean.getBoolean("sso.legacy.trust-forwarded-client-ip")},
+         * i.e. a JVM {@code -D} system property, so the identically-named YAML/env key
+         * ({@code SSO_LEGACY_TRUST_FORWARDED_CLIENT_IP}) silently did nothing: behind a proxy every
+         * {@code client_ip} stayed the proxy address and the per-IP lock was degraded to a no-op.
+         * It is now a real {@code @ConfigurationProperties} field like every other tunable.
+         */
+        private boolean trustForwardedClientIp = false;
+
+        /**
          * P0-6: the read-only legacy user database. Empty URL means "not configured": local/dev
          * falls back to the primary data source (where t_customer is a throwaway local table).
          */
@@ -602,6 +644,14 @@ public class SsoProperties {
 
         public void setLockDuration(Duration lockDuration) {
             this.lockDuration = lockDuration;
+        }
+
+        public boolean isTrustForwardedClientIp() {
+            return trustForwardedClientIp;
+        }
+
+        public void setTrustForwardedClientIp(boolean trustForwardedClientIp) {
+            this.trustForwardedClientIp = trustForwardedClientIp;
         }
     }
 

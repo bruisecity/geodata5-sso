@@ -183,14 +183,25 @@ public class SecurityConfig {
 
     /**
      * Chain 2: legacy CAS surface, including the form login the legacy login page posts to.
+     *
+     * <p><strong>P0-新2 (re-review 2026-11-30): the provider is constructed here, not injected.</strong>
+     * See {@link LegacyDualPasswordAuthenticationProvider} for the full account. In short: with
+     * {@code @Component} on the class <em>and</em> this method taking it as a parameter, the instance
+     * ended up in the local {@code ProviderManager} (explicitly) <em>and</em> in the global parent
+     * {@code AuthenticationManager}; a failed attempt executed the provider twice, wrote two audit
+     * rows, and tripped the 5-attempt lock on the third try. Constructing with {@code new} keeps a
+     * single registration path.
      */
     @Bean
     @Order(2)
     public SecurityFilterChain casChain(HttpSecurity http,
-                                        LegacyDualPasswordAuthenticationProvider provider,
+                                        cn.geodata.sso.user.LegacyUserRepository legacyUsers,
+                                        PasswordEncoder passwordEncoder,
                                         CasServiceTicketSuccessHandler casServiceTicketSuccessHandler,
                                         cn.geodata.sso.cas.captcha.CaptchaService captchaService,
                                         SsoProperties props) throws Exception {
+        LegacyDualPasswordAuthenticationProvider provider =
+                new LegacyDualPasswordAuthenticationProvider(legacyUsers, passwordEncoder, props);
         http.securityMatcher(casPaths())
                 .csrf(AbstractHttpConfigurer::disable) // legacy JSP posted no CSRF token
                 // P1-3 fix: CSRF stays disabled for protocol compatibility, but a cross-site POST

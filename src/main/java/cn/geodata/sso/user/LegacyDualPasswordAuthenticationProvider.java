@@ -14,7 +14,6 @@ import org.springframework.security.authentication.UsernamePasswordAuthenticatio
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.AuthenticationException;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
-import org.springframework.stereotype.Component;
 
 /**
  * Authentication provider implementing the "dual verification + upgrade on login" path required by
@@ -45,20 +44,21 @@ import org.springframework.stereotype.Component;
  *
  * <p>Note: the legacy {@code role_id}/{@code role_name} attributes were commented out in source, so
  * role-based authorities are internal only and are never emitted to CAS clients (T-17).
+ *
+ * <p><strong>P0-新2 (re-review 2026-11-30): this class is deliberately NOT a Spring bean.</strong>
+ * It used to carry {@code @Component} <em>and</em> be registered explicitly with
+ * {@code SecurityConfig.casChain(...).authenticationProvider(provider)}. Both routes put the same
+ * instance in the CAS chain: the explicit one in the local {@code ProviderManager}, and the bean in
+ * the global parent {@code AuthenticationManager} that the local manager delegates to on failure.
+ * A failed login therefore ran the provider twice, wrote <em>two</em> audit rows per attempt, and
+ * made the configured {@code lock-threshold: 5} trip on the third attempt (5 counted rows after 3
+ * tries). Exactly one registration path is now allowed: {@code SecurityConfig} constructs the
+ * instance itself with {@code new} and hands it to the one chain that needs it. Do not add
+ * {@code @Component} back - see {@code ProviderRegistrationTest} for the guard.
  */
-@Component
 public class LegacyDualPasswordAuthenticationProvider implements AuthenticationProvider {
 
     private static final Logger log = LoggerFactory.getLogger(LegacyDualPasswordAuthenticationProvider.class);
-
-    /**
-     * Whether to take the client IP from {@code X-Forwarded-For}. Off by default: the header is
-     * client-supplied, and trusting it would let an attacker evade the per-IP lock counter by
-     * changing one header value per attempt. Set {@code sso.legacy.trust-forwarded-client-ip: true}
-     * only when a trusted reverse proxy terminates the connection.
-     */
-    static final boolean TRUST_FORWARDED_FOR =
-            Boolean.getBoolean("sso.legacy.trust-forwarded-client-ip");
 
     /** Internal authority; deliberately not exported as a CAS attribute. */
     public static final String ROLE_USER = "ROLE_USER";
@@ -98,17 +98,34 @@ public class LegacyDualPasswordAuthenticationProvider implements AuthenticationP
             throw new LockedException("Too many failed attempts; the account is temporarily locked");
         }
 
-        LegacyUserRepository.LegacyUser user = users.findByUsername(username)
-                .orElseThrow(() -> new BadCredentialsException("Bad credentials"));
+        // ---------------------------------------------------------------------------------------
+        // P1-6 (re-review 2026-11-30): the failure audit used to be written only AFTER the user row
+        // was resolved. `findByUsername(username).orElseThrow(...)` threw for an unknown username
+        // before any recordFailure ran, so a scan with fabricated usernames produced 0 audit rows
+        // and the per-IP counter -- the only defence that is supposed to see enumeration -- never
+        // incremented. Verified by the re-review as `ghost_rows = 0` after 3 unknown-user attempts.
+        //
+        // Now every failed attempt is audited exactly once, whoever it was aimed at: the unknown
+        // branch writes the row itself, and the later branches keep their own single write. The
+        // ORDER matters for the per-IP count, not the per-account count, so nothing about the
+        // account threshold changes.
+        // ---------------------------------------------------------------------------------------
+        LegacyUserRepository.LegacyUser user = users.findByUsername(username).orElse(null);
+        if (user == null) {
+            recordFailure(username, clientIp, "UNKNOWN_USER");
+            throw new BadCredentialsException("Bad credentials");
+        }
 
         if (!user.isEnabled()) {
-            throw new BadCredentialsException("Account disabled");
+            recordFailure(username, clientIp, "ACCOUNT_DISABLED");
+            throw new BadCredentialsException("Bad credentials");
         }
         // Legacy auth SQL filtered on created_from='CAS'; keep the same gate but let config widen it
         // for local seeds. Prod keeps 'CAS' so behaviour matches the legacy statement exactly.
         String filter = l.getCreatedFromFilter();
         if (filter != null && !filter.isBlank() && !"*".equals(filter)
                 && !filter.equalsIgnoreCase(user.getCreatedFrom())) {
+            recordFailure(username, clientIp, "CREATED_FROM_MISMATCH");
             throw new BadCredentialsException("Bad credentials");
         }
 
@@ -204,8 +221,16 @@ public class LegacyDualPasswordAuthenticationProvider implements AuthenticationP
         }
     }
 
-    /** Source IP of the current request, used for the complementary per-IP failure counter. */
-    private static String currentClientIp() {
+    /**
+     * Source IP of the current request, used for the complementary per-IP failure counter.
+     *
+     * <p>P1-8 (re-review 2026-11-30): the trust switch is read from {@link SsoProperties}
+     * ({@code sso.legacy.trust-forwarded-client-ip}) instead of a JVM system property. The old
+     * {@code Boolean.getBoolean(...)} form made the YAML/env key a dead letter, so under a reverse
+     * proxy every {@code client_ip} stayed the proxy address and the per-IP lock never worked.
+     */
+    private String currentClientIp() {
+        boolean trustForwarded = props.getLegacy().isTrustForwardedClientIp();
         String forwarded = null;
         try {
             org.springframework.web.context.request.RequestAttributes attrs =
@@ -221,7 +246,7 @@ public class LegacyDualPasswordAuthenticationProvider implements AuthenticationP
                 // XFF is client-controlled: honouring it unconditionally would let an attacker
                 // reset the per-IP counter by rotating a header value. Only a deployment that
                 // really sits behind a trusted proxy turns this on.
-                if (TRUST_FORWARDED_FOR && forwarded != null && !forwarded.isBlank()) {
+                if (trustForwarded && forwarded != null && !forwarded.isBlank()) {
                     return forwarded;
                 }
                 return remote == null ? "" : remote;
@@ -229,7 +254,7 @@ public class LegacyDualPasswordAuthenticationProvider implements AuthenticationP
         } catch (RuntimeException ex) {
             // Outside a request (unit test calling authenticate directly): no IP to count.
         }
-        return TRUST_FORWARDED_FOR && forwarded != null ? forwarded : "";
+        return trustForwarded && forwarded != null ? forwarded : "";
     }
 
     @Override
