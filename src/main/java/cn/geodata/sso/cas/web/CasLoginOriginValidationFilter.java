@@ -103,9 +103,18 @@ public class CasLoginOriginValidationFilter extends OncePerRequestFilter {
                     : ("https".equalsIgnoreCase(requestScheme) ? 443 : 80);
             // Behind a proxy the container port can differ from the public one; allow the
             // standard port of the reported scheme as well.
-            Set<Integer> acceptablePorts = Set.of(expected,
-                    "https".equalsIgnoreCase(requestScheme) ? 443 : 80,
-                    "https".equalsIgnoreCase(scheme) ? 443 : 80);
+            //
+            // P0-新1 (re-review 2026-11-30): this used to be `Set.of(expected, stdScheme, stdOrigin)`.
+            // `Set.of` throws IllegalArgumentException on a duplicate element, and the duplicate is
+            // guaranteed: direct HTTP makes requestScheme and scheme both "http" (80 twice), and
+            // proxy-terminated TLS makes them both "https" (443 twice). The exception was swallowed
+            // by the catch below, which read as "not same origin" -- so EVERY browser login POST
+            // (all of which carry Origin) was answered 403. Deduplicate explicitly instead of
+            // relying on a set factory that rejects duplicates.
+            Set<Integer> acceptablePorts = new java.util.HashSet<>();
+            acceptablePorts.add(expected);
+            acceptablePorts.add("https".equalsIgnoreCase(requestScheme) ? 443 : 80);
+            acceptablePorts.add("https".equalsIgnoreCase(scheme) ? 443 : 80);
             return host.equalsIgnoreCase(request.getServerName())
                     && acceptablePorts.contains(effectivePort);
         } catch (IllegalArgumentException ex) {
