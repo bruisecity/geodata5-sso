@@ -176,13 +176,66 @@ kid（第 2 次启动）= Z_e3-xd3DyWijweBxiiw-g        ← 完全一致
 
 ## 5. 未验证项（诚实边界）
 
-- **PostgreSQL / MySQL / Redis 真实连接**：未验证。沙箱无 PG/MySQL/Redis；生产联调用 `application-prod.yml` +
-  docker-compose（含只读 MySQL 账号、双数据源），schema 均为标准 DDL。`/actuator/health` 在无 Redis 时按预期 DOWN。
-- **生产部署实测（双池启动日志、只读账号拒绝写）**：未在真实 PG+MySQL 环境跑过。代码路径有单测与启动告警/拒绝逻辑，
-  但"两个 Hikari 池出现在生产启动日志里"这一复验项需要部署侧联调时补验。
+> **2026-11-30 更新（部署前检查①：真实中间件联调）**
+> 前两条已从「未验证」推进到「已实测」，结论是**实测不通过**，不是通过。详见
+> `docs/deployment-checklist.md` 与 `deploy/preflight.sh`。
+> 沙箱无 Docker（`docker: NOT FOUND`、`/var/run/docker.sock` 不存在），因此改用用户态二进制拉起
+> 真实的 **PostgreSQL 16.16 / MySQL 8.0.36 / Redis 7.2.4**，把 compose 里两个 initdb 挂载的 DDL
+> 原样灌入真实 PG，再以 `prod` profile 启动应用取证。
+
+- **PostgreSQL / MySQL / Redis 真实连接**：**已实测，部分通过**。
+  - PG16.16 / MySQL 8.0.36 / Redis 7.2.4 均实连成功，端口 5432 / 3306 / 6379 可达；
+  - initdb 的两个 DDL 原样应用成功：9 张表全建（`cas_*`、`sso_*`、`oauth2_*`、`user_identity_binding`），
+    `t_customer` 在 PG 中为 **0**（无假 legacy 表，P0-6 修复生效）；
+  - `/actuator/health` 双向实测成立：Redis 在线 → `200 {"status":"UP"}`；
+    指向无人监听端口 → `503 {"status":"DOWN"}`（`liveness`/`readiness` 仍 UP，探针语义需另议）；
+  - **未通过**：`sso_signing_key` 落库为 **0**，写入报 `Connection is read-only` —— 根因是下面的双池缺陷。
+
+- **生产部署实测（双池启动日志、只读账号拒绝写）**：**已实测，不通过（P0 缺陷）**。
+  启动日志里**只有一个** Hikari 池 `legacy-readonly`，**没有任何主 PG 池**（无 `HikariPool-1`、无 `PgConnection`）。
+  Boot `--debug` 条件评估报告给出机制：
+  `DataSourceAutoConfiguration.PooledDataSourceConfiguration` 因
+  `@ConditionalOnMissingBean(DataSource)` 发现已存在 `legacyDataSource` 而 **不创建主池**；
+  `JdbcTemplateAutoConfiguration` 的 `@ConditionalOnSingleCandidate` 把 `legacyDataSource` 认成唯一候选。
+  后果：7 处按类型注入（无 `@Qualifier`）的 `JdbcTemplate` 全部落到 MySQL 只读池，
+  「自有表」实际写进了 legacy 只读库。交叉证据：`pg_stat_activity(datname=sso)` 连接数 **0**，
+  `information_schema.processlist` 中 `readonly_user` 连接 **8** 条（正好等于 `maximum-pool-size=8`）。
+  - 只读账号权限本身是对的：`GRANT SELECT ON geodata.*`，`INSERT` 实测报
+    `1142 INSERT command denied to user 'readonly_user'@'localhost' for table 't_customer'`；
+  - 但**应用侧只读拒绝未被真正触发**（写请求没走到预期路径），该项不得核销为通过。
+  - 同一根因链上还有两个必须一起修的缺陷：主数据源驱动在 base `application.yml` 里硬编码
+    `org.h2.Driver` 且 prod 未覆盖（主池一旦建起来就会 `Driver org.h2.Driver claims to not accept jdbcUrl`）；
+    `deploy/Dockerfile` 不 COPY `application-prod.yml`、compose 也不挂载它（prod 配置实际未加载）。
+  - **`docker compose up` 本体未能执行**（沙箱无 Docker），该项「三服务全绿」只能在部署机核销。
 - **验证码图片 OCR 可读性**：`/cas/captcha.jpg` 渲染逻辑有单测参数（尺寸/长度），"人眼可读"未验证（无真实用户）。
 - **第三方登录联邦**：仅建表（user_identity_binding），无 Provider 接入——一期范围外。
 - T-15（user/CASold 第二张表）：按"两表并存、CASold 首次登录强制绑定"设计，未实现绑定流程（一期范围外，等业务确认）。
+
+### 5.1 收口轮更新（2026-12-01）：D1/D2/D3 修复后，上节两条「未通过」已转 PASS
+
+上节把「真实连接」与「生产部署实测」两条记为未通过，原因是 D1（主 PG 池未创建）+ D2（prod 未覆盖 H2 驱动）
++ D3（prod 配置未加载）。三个缺陷已按 `docs/deployment-checklist.md` §7 修复并逐条实测：
+
+| 项 | 修复前（2026-11-30） | 修复后（2026-12-01 实测） |
+|----|---------------------|--------------------------|
+| 主 PG 池 | 无（`pg_stat_activity` 0） | `HikariPool-1` + `PgConnection`，PG 侧 10 条连接 |
+| legacy 池 | `legacy-readonly`，MySQL 8 条 | 同上，且写入不再误落到它 |
+| `sso_signing_key` | 0，写入报 `Connection is read-only` | **1**，`kid=iNDb6aFaj0GBnGWiIBEk6Q`，pkcs8 长 1624 / x509 长 392 |
+| 只读拒写 | 仅 MySQL 侧 1142 | L1 1142 + L2 池 `isReadOnly()` + L3 `assertWritable` 抛异常 |
+| prod 配置是否加载 | 未加载（`GEODATA5SSID` 未生效） | **加载**：`GEODATA5SSID=<...>; HttpOnly; SameSite=Lax` |
+| prod 验证码 | 未校验 | 无 `yzm` / 错 `yzm` 均 302 `?error=验证码错误或已失效`，不发票 |
+| prod CASTGC | 无 `Secure` | `CASTGC=TGT-...; Expires=...; Max-Age=28800; Path=/; **Secure**; HttpOnly; SameSite=Lax` |
+
+D3 的「prod 是否真的生效」用真实 HTTP 收敛：`/cas/login` 页面渲染 `name="yzm"` + `captcha.jpg`；
+POST 无验证码与错验证码都被 302 打回；会话 cookie 名为 `GEODATA5SSID`（不是 `JSESSIONID`）；
+登录成功后 `CASTGC` 带 `Secure`。
+**取证方式有一处保留**：为在沙箱里驱动到「登录成功」这一步，启动时用命令行参数单独把
+`--sso.cas.login-page.captcha-required=false` 覆盖掉（命令行优先级最高），其余全部来自
+`deploy/application-prod.yml`。因此上表中除「验证码被强制」一条来自验证码开启的那次运行外，
+其余 prod 行为证据都来自这份 overlay 本身。
+
+仍未核销：`docker compose up` 本体（沙箱无 Docker，B1），以及容器内 prod 行为——
+两者都只能在部署机上执行，不得在本沙箱标为通过。
 
 ## 6. 双轨口令结论（架构 5.7 分歧点的裁决）
 
