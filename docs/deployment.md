@@ -81,6 +81,50 @@ SSO_CAS_SERVICE_PATTERNS='https://gis\.example\.gov\.cn/.*,https://report\.examp
 导致生产"开了验证码"却从不强制（`CaptchaEnforcementTest` 现在锁住这两种情况：
 缺 `yzm`、错 `yzm` 都必须失败且不发票据）。
 
+### 4.1 上线前人工走查（部署机浏览器，必做）
+
+脚本无法替代这一步：它验的是**你面前这块屏、这台机器的字体渲染**下验证码是否真的读得出。
+在部署机上用真实浏览器（Chrome / Edge 均可）执行：
+
+| # | 操作 | 预期结果 |
+|---|---|---|
+| 1 | 打开 `https://<部署域名>/cas/login?service=<已登记服务>` | 200，页面出现验证码图片与输入框 |
+| 2 | 点验证码图一次 | 图片刷新（`/captcha.jpg?t=...`，浏览器 Network 里是新的 PNG 请求） |
+| 3 | 肉眼连续看 10 张（每次点图刷新），逐张写下猜的 4 个字符，先不上机 | **10 张里至少 9 张能一眼读清**；出现"某位字符被干扰线盖住看不清"记为失败 |
+| 4 | 输入第 3 步刚那一张的字符 + 正确账号口令，提交 | 302 跳到 `service`，URL 带 `ticket=ST-...`；响应 `Set-Cookie` 含 `CASTGC` |
+| 5 | 刷新页面换一张码，故意输错一位字符 + 正确账号口令，提交 | 回到登录页且 `?error=验证码错误或已失效`；**无 `ticket=`、无 `CASTGC`** |
+| 6 | 提交时把页面里 `yzm` 输入框留空 | 同上被拒，不发票据 |
+| 7 | 浏览器 DevTools 看第 1 步的 `/captcha.jpg` 响应头 | `Content-Type: image/png`、`Cache-Control: no-store,no-cache,must-revalidate`；**不应出现 `X-Captcha-Truth`**（该头只存在于采样副本，仓库代码不会输出） |
+| 8 | 若部署机是高分屏，把浏览器缩放到 125%/150% 再看第 3 步 | 字符仍完整、不糊；若出现字形被裁，记录缩放比例与截图 |
+
+判读标准说明：步骤 3 的"一眼读清"指 3 秒内能确定 4 个字符，不需要靠猜。
+不达标的处理路径见本节下方"字体差异复测"。
+
+**字体差异复测**：容器基础镜像若与本机字体不同，字形宽度会变，步距 20px 的边缘余量（本机实测余 12px）
+可能被吃掉。复测方式：
+
+```bash
+# 在部署机上取 30 张，看第 4 个字符是否被右边界裁掉（纯背景列应为 0，裁切会看到贴边墨迹）
+for i in $(seq 1 30); do curl -s -c /tmp/cj -b /tmp/cj \
+  "http://localhost:9000/captcha.jpg" -o /tmp/cap_$i.png; done
+python3 - <<'PY'
+from PIL import Image; import numpy as np, glob
+for f in sorted(glob.glob('/tmp/cap_*.png')):
+    a=np.asarray(Image.open(f).convert('L')).astype(int)
+    print(f, 'right-edge-ink' if a[:,-3:].min()<140 else 'ok')
+PY
+```
+
+全部 `ok` 即步距安全；若普遍 `right-edge-ink`，说明该字体更宽，需把 `sso.cas.captcha.width`
+调到 108–112（或把步距降到 19），改后重跑本节步骤 1–6。
+
+### 4.2 本机已完成的实测（供对照，不必重做）
+
+- 40 张样本人眼盲读 40/40；OCR 整串 60%（改前同口径 36/40、36.7%）——方法与明细见 `docs/verification.md` §8。
+- 样本图归档在 `docs/captcha-samples/`（before / after 各 40 张，配 `readability-*.csv`）。
+
+
+
 ## 5. 启动与自检
 
 ```bash

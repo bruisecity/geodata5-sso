@@ -59,12 +59,20 @@ public class CaptchaService {
         g.setColor(new Color(0xF4F6F9));
         g.fillRect(0, 0, w, h);
 
-        // noise
-        for (int i = 0; i < 24; i++) {
+        // Interference lines: 8, not 24. Single-variable A/B over 60 samples each (docs/verification.md §8):
+        // with 24 full-width lines, exact-string OCR was 36.7% and 7/60 images produced no detection at
+        // all, because a line crossing several glyphs merges them into one detection box. At 8 lines the
+        // same build scores 65.0% / 60.0% with 0-1/60 blank, while seams between glyphs stay inked in
+        // 60/60 samples (template slicing still fails).
+        for (int i = 0; i < 8; i++) {
             g.setColor(new Color(random.nextInt(200), random.nextInt(200), random.nextInt(200)));
             g.drawLine(random.nextInt(w), random.nextInt(h), random.nextInt(w), random.nextInt(h));
         }
 
+        // Advance stays at 20 px. Measured with no-noise rendering over 40 samples: rightmost ink stops
+        // at x=87 (0/40 clipped). At advance 22 it reaches x=99, the 4th glyph sits against the right
+        // edge and 7/40 samples clip. Widening the canvas is not an option either: the login page draws
+        // it with object-fit: cover at 92x38 (casLogin.html), so extra width is cropped, not shown.
         g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 22));
         for (int i = 0; i < text.length(); i++) {
             g.setColor(new Color(random.nextInt(120), random.nextInt(120), random.nextInt(160)));
