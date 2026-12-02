@@ -83,7 +83,10 @@ public class BootstrapSeeder implements ApplicationRunner {
             // P0-2: the secret is stored through the delegating encoder, i.e. "{bcrypt}<hash>".
             // Storing "{noop]<plaintext>" only worked while the PasswordEncoder bean was absent;
             // SAS picks that bean up and a bare BCrypt encoder then rejected a correct secret.
-            RegisteredClient rc = AuthorizationServerConfig.buildClient(seed, encoder);
+            // P2-2: client_secret_post is opt-in; the seeded registration must match exactly what the
+            // deployment decided, otherwise the local H2 demo would keep a method prod refuses.
+            RegisteredClient rc = AuthorizationServerConfig.buildClient(
+                    seed, encoder, props.getSecurity().isClientSecretPostEnabled());
             clients.save(rc);
             log.info("seeded OAuth client {} (public={}, redirectUris={})",
                     seed.getClientId(), seed.isPublicClient(), seed.getRedirectUris());

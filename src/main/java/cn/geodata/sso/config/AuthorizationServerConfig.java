@@ -60,14 +60,45 @@ public class AuthorizationServerConfig {
      * {@code user_code_value} SQL error.
      *
      * <p>{@code SecurityJacksonModules.getModules(loader, validatorBuilder)} lets each security module
-     * register its own whitelist entries into the builder; {@code cn.geodata.sso.} is added explicitly
-     * so the principal and its attribute map survive a round trip.
+     * register its own whitelist entries into the builder.
+     *
+     * <p><strong>P2-4 narrowing (deploy gate 4, 2026-11-30).</strong> The first version of this
+     * method added {@code allowIfSubType("cn.geodata.sso.")}, {@code "java.util."} and
+     * {@code "java.lang."} as name prefixes. {@code allowIfSubType(String)} compares with
+     * {@code String.startsWith}, so those three entries allow-listed every class in the application
+     * package plus the whole of {@code java.util} and {@code java.lang} - a gadget-class surface
+     * that is orders of magnitude wider than what the authorization store actually needs. The
+     * reachable gadget chain is a real cache poisoning vector: the blob is attacker-influenceable
+     * only through a compromised database account, but a failed deserialization there is a 500 on the
+     * token endpoint for every client.
+     *
+     * <p>What is actually required was read off the persisted blobs rather than guessed: after a
+     * full code flow plus a {@code client_credentials} call, the type ids in
+     * {@code oauth2_authorization} were {@code java.util.Collections$UnmodifiableMap} /
+     * {@code $UnmodifiableSet} / {@code $UnmodifiableRandomAccessList} / {@code $SingletonList},
+     * {@code java.util.ArrayList}, {@code java.util.LinkedHashMap}, {@code java.util.LinkedHashSet},
+     * {@code java.util.ImmutableCollections$List12}, {@code java.net.URL}, {@code java.time.Instant},
+     * {@code OAuth2AuthorizationRequest}, {@code UsernamePasswordAuthenticationToken},
+     * {@code SimpleGrantedAuthority}, {@code WebAuthenticationDetails} and
+     * {@code cn.geodata.sso.user.CasUserPrincipal}. Everything except the last one and
+     * {@code ImmutableCollections$*} is registered by Spring's own modules through the builder
+     * passed in here; those two are what this method has to add, and it adds exactly them:
+     * the principal class by identity and the JDK immutable-collection family by an anchored name
+     * pattern that cannot match any other package.
      */
     static tools.jackson.databind.json.JsonMapper authorizationJsonMapper() {
         var validatorBuilder = tools.jackson.databind.jsontype.BasicPolymorphicTypeValidator.builder()
-                .allowIfSubType("cn.geodata.sso.")
-                .allowIfSubType("java.util.")
-                .allowIfSubType("java.lang.");
+                // The only application type the store round-trips: the authenticated principal.
+                .allowIfSubType(cn.geodata.sso.user.CasUserPrincipal.class)
+                // java.util.ImmutableCollections$List12 et al. are emitted by the JDK for
+                // List.of(...) / Set.of(...) and are not in Spring's allow-list. The Pattern
+                // overload is a FULL match (BasicPolymorphicTypeValidator Builder$5 runs
+                // Pattern.matcher(name).matches()), so the anchored pattern covers the whole
+                // ImmutableCollections family and nothing else. NOTE: the String overload is a
+                // startsWith PREFIX match and the regex would never match there - a mistake caught
+                // by the P2 tests, not by reading.
+                .allowIfSubType(java.util.regex.Pattern
+                        .compile("java\\.util\\.ImmutableCollections\\$.*"));
         var modules = org.springframework.security.jackson.SecurityJacksonModules.getModules(
                 AuthorizationServerConfig.class.getClassLoader(), validatorBuilder);
         return tools.jackson.databind.json.JsonMapper.builder()
@@ -137,16 +168,17 @@ public class AuthorizationServerConfig {
     /**
      * Builds a registered client from a seed definition.
      *
-     * <p>PKCE: public clients get {@code requireProofKey(true)} and no secret; confidential clients
-     * keep {@code client_secret_basic} primary with {@code client_secret_post} accepted because the
-     * legacy ecosystem posts form-encoded credentials.
+     * <p>PKCE: public clients get {@code requireProofKey(true)} and no secret. Confidential clients
+     * get {@code client_secret_basic} only by default - see {@link #buildClient(SsoProperties.Bootstrap.SeedClient,
+     * org.springframework.security.crypto.password.PasswordEncoder, boolean)} for why
+     * {@code client_secret_post} is opt-in (P2-2).
      */
     public static RegisteredClient buildClient(SsoProperties.Bootstrap.SeedClient seed) {
-        return buildClient(seed, null);
+        return buildClient(seed, null, false);
     }
 
     /**
-     * Same, but hashing the client secret with the application {@code PasswordEncoder}.
+     * Same, hashing the client secret with the application {@code PasswordEncoder}.
      *
      * <p>P0-2 fix (quality review 2026-11-29): the secret used to be stored as
      * {@code {noop}<plaintext>}. Spring Authorization Server takes the {@code PasswordEncoder} bean
@@ -156,10 +188,27 @@ public class AuthorizationServerConfig {
      * now stored as {@code {bcrypt}<hash>} and the encoder is delegating, so the prefix selects the
      * right algorithm.
      *
-     * <p>The two-argument overload exists so seeding and tests can share the exact same code path.
+     * <p>The overload exists so seeding and tests can share the exact same code path.
      */
     public static RegisteredClient buildClient(SsoProperties.Bootstrap.SeedClient seed,
                                                org.springframework.security.crypto.password.PasswordEncoder encoder) {
+        return buildClient(seed, encoder, false);
+    }
+
+    /**
+     * Full form: {@code clientSecretPostEnabled} decides whether {@code client_secret_post} is
+     * registered alongside {@code client_secret_basic} (P2-2, deploy gate 4).
+     *
+     * <p>The javadoc this replaces claimed {@code client_secret_post} was kept "because the legacy
+     * ecosystem posts form-encoded credentials". That claim had no source: the legacy JSP never
+     * called this token endpoint, no config or test exercised the method, and the review found no
+     * client inventory. It is now a switch - default off - and {@code SecurityConfig} additionally
+     * strips the POST-body converter at the endpoint, so an already-registered row cannot keep a
+     * method that the deployment has decided against.
+     */
+    public static RegisteredClient buildClient(SsoProperties.Bootstrap.SeedClient seed,
+                                               org.springframework.security.crypto.password.PasswordEncoder encoder,
+                                               boolean clientSecretPostEnabled) {
         // Grant selection is driven by what the client actually is, not by "confidential vs public":
         // a service identity (no redirect URI, no interactive user) is client_credentials only.
         // Registering authorization_code for it trips RegisteredClient.Builder's invariant
@@ -182,8 +231,10 @@ public class AuthorizationServerConfig {
                     : org.springframework.security.crypto.factory.PasswordEncoderFactories
                             .createDelegatingPasswordEncoder().encode(secret);
             b.clientSecret(encoded)
-                    .clientAuthenticationMethod(ClientAuthenticationMethod.CLIENT_SECRET_BASIC)
-                    .clientAuthenticationMethod(ClientAuthenticationMethod.CLIENT_SECRET_POST);
+                    .clientAuthenticationMethod(ClientAuthenticationMethod.CLIENT_SECRET_BASIC);
+            if (clientSecretPostEnabled) {
+                b.clientAuthenticationMethod(ClientAuthenticationMethod.CLIENT_SECRET_POST);
+            }
         }
 
         if (seed.getRedirectUris() != null && !seed.getRedirectUris().isEmpty()) {

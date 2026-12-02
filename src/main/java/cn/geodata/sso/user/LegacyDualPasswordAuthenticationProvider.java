@@ -76,8 +76,38 @@ public class LegacyDualPasswordAuthenticationProvider implements AuthenticationP
         this.props = props;
     }
 
+    /**
+     * P2-3 (deploy gate 4): fail-closed gate.
+     *
+     * <p>Before this, every ledger call in {@link LegacyUserRepository} swallowed its
+     * {@code RuntimeException} and substituted a benign answer: the failure INSERT was lost in a
+     * {@code catch}, the counters returned 0, and {@code isLockedOut} returned {@code false}. A
+     * database fault therefore turned the lock policy off <em>silently</em> - the one state an
+     * attacker benefits from. The repository now raises {@link LedgerUnavailableException} instead
+     * of inventing an answer, and every policy decision is delegated to
+     * {@link SsoProperties.Legacy.LedgerFailurePolicy}.
+     *
+     * <p>The chosen default is {@code FAIL_CLOSED}: an unreadable or unwritable ledger means we
+     * cannot tell whether the account is locked, so the login is refused (a {@link LockedException},
+     * which the form-login handler renders as a normal "refused" page, not a 500). This converts
+     * "no lock policy" into "no logins while the database is broken", which is the safe direction
+     * for an authentication service: an outage in the audit store cannot be used to brute-force.
+     *
+     * <p>Deliberately no try/catch for the credential path itself: only the ledger signal is
+     * converted here, so a database fault while reading the user row keeps its own behaviour.
+     */
     @Override
     public Authentication authenticate(Authentication authentication) throws AuthenticationException {
+        try {
+            return doAuthenticate(authentication);
+        } catch (LedgerUnavailableException ex) {
+            log.error("failure ledger unavailable - refusing login (fail-closed): op={}", ex.getOperation(), ex);
+            throw new LockedException(
+                    "Authentication is temporarily unavailable; the failure ledger cannot be read or written");
+        }
+    }
+
+    private Authentication doAuthenticate(Authentication authentication) {
         String username = String.valueOf(authentication.getPrincipal());
         String presented = String.valueOf(authentication.getCredentials());
         if (username.isBlank() || presented.isEmpty()) {

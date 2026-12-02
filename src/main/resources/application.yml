@@ -88,7 +88,16 @@ sso:
     lock-threshold: 5
     lock-window: 30m
     lock-duration: 30m
+    # P2-3 (deploy gate 4): what to do when sso_login_audit cannot be read or written.
+    # FAIL_CLOSED (default) refuses the login - an unreadable lock state must not mean "unlocked".
+    # DEGRADED_COUNTER falls back to a per-JVM in-memory counter (weaker behind multiple instances).
+    # FAIL_OPEN keeps the old silent behaviour; it is a documented escape hatch, not a recommendation.
+    ledger-failure-policy: FAIL_CLOSED
   security:
+    # P2-2 (deploy gate 4): client_secret_post is an RFC 6749 2.3.1 alternative that leaks the
+    # secret into request bodies/logs. Basic only by default; flip to true only for a client that
+    # genuinely cannot send an Authorization header (none is known).
+    client-secret-post-enabled: false
     require-captcha-for-form-login: false
     enforce-pkce-for-public-clients: true
     access-token-ttl: 15m

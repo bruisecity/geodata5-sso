@@ -41,6 +41,9 @@ import org.springframework.transaction.annotation.Transactional;
 @Component
 public class LegacyUserRepository {
 
+    private static final org.slf4j.Logger log =
+            org.slf4j.LoggerFactory.getLogger(LegacyUserRepository.class);
+
     /**
      * Pool for our OWN extension tables (sso_user_credential / sso_login_audit). Never the legacy
      * table: the legacy boundary has its own read-only pool (P0-6).
@@ -53,13 +56,28 @@ public class LegacyUserRepository {
     private final SsoProperties props;
     private final PasswordEncoder passwordEncoder;
 
+    /** P2-3: split out so a ledger failure is a signal, not a swallowed "zero". */
+    private final LoginAuditLedger ledger;
+
+    /** P2-3 DEGRADED_COUNTER fallback; unused under the default FAIL_CLOSED policy. */
+    private final InMemoryFailureLedger memoryLedger = new InMemoryFailureLedger();
+
     public LegacyUserRepository(JdbcTemplate jdbc,
                                 @Qualifier(LegacyDataSourceConfig.LEGACY_JDBC_TEMPLATE) JdbcTemplate legacyJdbc,
                                 SsoProperties props, PasswordEncoder passwordEncoder) {
+        this(jdbc, legacyJdbc, props, passwordEncoder, null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public LegacyUserRepository(JdbcTemplate jdbc,
+                                @Qualifier(LegacyDataSourceConfig.LEGACY_JDBC_TEMPLATE) JdbcTemplate legacyJdbc,
+                                SsoProperties props, PasswordEncoder passwordEncoder,
+                                LoginAuditLedger ledger) {
         this.jdbc = jdbc;
         this.legacyJdbc = legacyJdbc;
         this.props = props;
         this.passwordEncoder = passwordEncoder;
+        this.ledger = ledger == null ? new LoginAuditLedger(jdbc) : ledger;
     }
 
     /**
@@ -117,7 +135,10 @@ public class LegacyUserRepository {
                     username);
             return rows.stream().findFirst();
         } catch (RuntimeException ex) {
-            return Optional.empty();
+            // A read failure must not be reported as "no credential row": that would silently
+            // demote an upgraded account back onto the legacy comparison path (P2-3). The caller
+            // applies sso.legacy.ledger-failure-policy to the raised signal.
+            throw new LedgerUnavailableException("findCredentialState", ex);
         }
     }
 
@@ -257,8 +278,7 @@ public class LegacyUserRepository {
     /**
      * Extension-table write: records the last successful login without touching the legacy table.
      *
-     * <p>{@code REQUIRES_NEW}: audit rows must survive a surrounding rollback. A failed login throws,
-     * and the platform would otherwise discard the very rows the lock policy counts.
+     * <p>{@code REQUIRES_NEW}: audit rows must survive a surrounding rollback.
      */
     @Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
     public void recordSuccessfulLogin(String username, String clientIp) {
@@ -266,20 +286,28 @@ public class LegacyUserRepository {
             jdbc.update(
                     "insert into sso_login_audit (username, event, client_ip, occurred_at) values (?, 'LOGIN_SUCCESS', ?, now())",
                     username, clientIp);
-        } catch (RuntimeException ignored) {
-            // Audit must never break authentication.
+        } catch (RuntimeException ex) {
+            // Success auditing is a record, not a defence: losing it does not let anyone in, so
+            // it stays best-effort (unlike the failure ledger below, P2-3).
+            log.warn("success audit write failed for {}: {}", username, ex.toString());
         }
     }
 
-    /** Extension-table write: records a failed attempt for the modern lock policy. */
+    /**
+     * Extension-table write: records a failed attempt for the modern lock policy.
+     *
+     * <p>P2-3 (deploy gate 4, 2026-11-30): this used to swallow the exception. Combined with the
+     * {@code catch -> return 0} counters below, a write failure meant "no failures were recorded"
+     * <em>and</em> "no failures are counted", so the threshold of five could never trip and guessing
+     * was unlimited. A write that cannot be recorded is now a signal; the caller decides (refuse the
+     * login, or count in memory) according to {@code sso.legacy.ledger-failure-policy}.
+     */
     @Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
     public void recordFailedLogin(String username, String clientIp, String reason) {
         try {
-            jdbc.update(
-                    "insert into sso_login_audit (username, event, client_ip, occurred_at) values (?, ?, ?, now())",
-                    username, "LOGIN_FAILURE:" + reason, clientIp);
-        } catch (RuntimeException ignored) {
-            // Audit must never break authentication.
+            ledger.insert(username, "LOGIN_FAILURE:" + reason, clientIp);
+        } catch (LedgerUnavailableException ex) {
+            policy().onWriteFailure(this, username, clientIp, ex);
         }
     }
 
@@ -297,18 +325,19 @@ public class LegacyUserRepository {
      *
      * <p>P0-4: this method existed but was never called, so the configured {@code lock-threshold: 5}
      * had no effect - eight wrong passwords in a row still let the ninth (correct) one in.
+     *
+     * <p>P2-3: a query failure no longer answers {@code 0}. Under FAIL_CLOSED this throws
+     * {@link LedgerUnavailableException}, which the provider turns into a refused login; under
+     * DEGRADED_COUNTER it answers from the in-memory ledger with the same window.
      */
     public int countRecentFailures(String username, java.time.Instant since) {
+        java.time.Instant from = since != null
+                ? since
+                : java.time.Instant.now().minus(props.getLegacy().getLockWindow());
         try {
-            java.sql.Timestamp from = java.sql.Timestamp.from(
-                    since != null ? since : java.time.Instant.now().minus(props.getLegacy().getLockWindow()));
-            Integer n = jdbc.queryForObject(
-                    "select count(*) from sso_login_audit "
-                            + "where username = ? and event like 'LOGIN_FAILURE%' and occurred_at > ?",
-                    Integer.class, username, from);
-            return n == null ? 0 : n;
-        } catch (RuntimeException ex) {
-            return 0;
+            return ledger.countFailuresForUsername(username, from);
+        } catch (LedgerUnavailableException ex) {
+            return policy().onReadFailure(this, username, null, from, ex, false);
         }
     }
 
@@ -323,30 +352,25 @@ public class LegacyUserRepository {
         if (clientIp == null || clientIp.isBlank()) {
             return 0;
         }
+        java.time.Instant from = since != null
+                ? since
+                : java.time.Instant.now().minus(props.getLegacy().getLockWindow());
         try {
-            java.sql.Timestamp from = java.sql.Timestamp.from(
-                    since != null ? since : java.time.Instant.now().minus(props.getLegacy().getLockWindow()));
-            Integer n = jdbc.queryForObject(
-                    "select count(*) from sso_login_audit "
-                            + "where client_ip = ? and event like 'LOGIN_FAILURE%' and occurred_at > ?",
-                    Integer.class, clientIp, from);
-            return n == null ? 0 : n;
-        } catch (RuntimeException ex) {
-            return 0;
+            return ledger.countFailuresForIp(clientIp, from);
+        } catch (LedgerUnavailableException ex) {
+            return policy().onReadFailure(this, null, clientIp, from, ex, true);
         }
     }
 
     /** Whether the account is currently inside a lock window (a distinct event, not a failure). */
     public boolean isLockedOut(String username) {
+        java.time.Instant from = java.time.Instant.now().minus(props.getLegacy().getLockDuration());
         try {
-            Integer n = jdbc.queryForObject(
-                    "select count(*) from sso_login_audit where username = ? and event = 'LOGIN_LOCKED' "
-                            + "and occurred_at > ?",
-                    Integer.class, username,
-                    java.sql.Timestamp.from(java.time.Instant.now().minus(props.getLegacy().getLockDuration())));
-            return n != null && n > 0;
-        } catch (RuntimeException ex) {
-            return false;
+            return ledger.lockRecorded(username, from);
+        } catch (LedgerUnavailableException ex) {
+            // Same fail-open shape as the counters: "cannot read the lock" used to answer "not
+            // locked". Under FAIL_CLOSED this throws and the login is refused (P2-3).
+            return policy().onLockReadFailure(this, username, from, ex);
         }
     }
 
@@ -354,13 +378,31 @@ public class LegacyUserRepository {
     @Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
     public void recordLockout(String username, String clientIp) {
         try {
-            jdbc.update(
-                    "insert into sso_login_audit (username, event, client_ip, occurred_at) "
-                            + "values (?, 'LOGIN_LOCKED', ?, now())",
-                    username, clientIp);
-        } catch (RuntimeException ignored) {
-            // Audit must never break authentication.
+            ledger.insert(username, "LOGIN_LOCKED", clientIp);
+        } catch (LedgerUnavailableException ex) {
+            policy().onLockWriteFailure(this, username, ex);
         }
+    }
+
+    /**
+     * The configured failure-ledger policy (P2-3).
+     *
+     * <p>Exposed so the provider can pre-check {@code FAIL_CLOSED} before it does any credential work
+     * and so tests can assert the decision without guessing at internals.
+     */
+    public SsoProperties.Legacy.LedgerFailurePolicy ledgerPolicy() {
+        return props.getLegacy().getLedgerFailurePolicy() == null
+                ? SsoProperties.Legacy.LedgerFailurePolicy.FAIL_CLOSED
+                : props.getLegacy().getLedgerFailurePolicy();
+    }
+
+    private LedgerFailurePlumbing policy() {
+        return new LedgerFailurePlumbing(ledgerPolicy(), memoryLedger, props.getLegacy());
+    }
+
+    /** Test seam: clears the in-memory fallback ledger between cases. */
+    void clearMemoryLedger() {
+        memoryLedger.clear();
     }
 
     /** Builds the principal attribute map consumed by {@link cn.geodata.sso.cas.attr.CasAttributeAssembler}. */

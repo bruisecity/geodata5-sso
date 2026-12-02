@@ -134,14 +134,31 @@ public class SecurityConfig {
     public SecurityFilterChain authorizationServerChain(
             HttpSecurity http,
             org.springframework.security.config.annotation.web.configurers.oauth2.server.authorization
-                    .OAuth2AuthorizationServerConfigurer authorizationServerConfigurer) throws Exception {
+                    .OAuth2AuthorizationServerConfigurer authorizationServerConfigurer,
+            SsoProperties props) throws Exception {
         http.securityMatcher(authorizationServerConfigurer.getEndpointsMatcher())
                 // .oidc(withDefaults()) registers OidcProviderConfigurationEndpointFilter
                 // (/.well-known/openid-configuration) and friends; without it the endpointsMatcher
                 // still lists the path but no filter serves it - discovery 404s. Found by runtime
                 // smoke probe.
                 .with(authorizationServerConfigurer, c -> c
-                        .oidc(org.springframework.security.config.Customizer.withDefaults()))
+                        .oidc(org.springframework.security.config.Customizer.withDefaults())
+                        // P2-2 (deploy gate 4): refuse client_secret_post at the endpoint, not only at
+                        // registration time. Registration only governs NEW rows; a database seeded
+                        // before this switch existed (the local demo, or any pre-existing prod row)
+                        // still lists the method, so the converter has to go as well. Removing the
+                        // converter makes the token endpoint treat a body-carried secret as "no client
+                        // authentication attempted": the request then falls through to the grant
+                        // handler and is refused with invalid_client, which is exactly RFC 6749 2.3.1
+                        // behaviour for a server that supports Basic only.
+                        .clientAuthentication(clientAuth -> {
+                            if (!props.getSecurity().isClientSecretPostEnabled()) {
+                                clientAuth.authenticationConverters(converters -> converters.removeIf(
+                                        c2 -> c2 instanceof org.springframework.security.oauth2.server
+                                                .authorization.web.authentication
+                                                .ClientSecretPostAuthenticationConverter));
+                            }
+                        }))
                 .authorizeHttpRequests(auth -> auth.anyRequest().authenticated())
                 .exceptionHandling(ex -> ex
                         // The authorization endpoint is a BROWSER flow: an unauthenticated visitor

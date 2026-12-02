@@ -416,6 +416,37 @@ public class SsoProperties {
         private boolean trustForwardedClientIp = false;
 
         /**
+         * P2-3 (deploy gate 4, 2026-11-30): what the lock policy does when its own ledger
+         * ({@code sso_login_audit}) cannot be read or written.
+         *
+         * <p>Before this existed the repository answered every ledger failure with a neutral value:
+         * a SELECT that threw returned {@code 0} failures, {@code isLockedOut} returned {@code false},
+         * and an INSERT that threw was swallowed. Those three neutral answers compose into a
+         * fail-open: the audit write fails, the counter therefore reads zero, the threshold of five
+         * is never reached and password guessing runs unlimited. A security counter that silently
+         * reads zero when it cannot read is not a counter.
+         *
+         * <p>{@link LedgerFailurePolicy#FAIL_CLOSED} (default) refuses the login when the ledger is
+         * unusable, so an attacker cannot gain unlimited attempts by breaking the audit table.
+         * {@link LedgerFailurePolicy#DEGRADED_COUNTER} keeps availability by falling back to an
+         * in-process counter that applies the same threshold/window/lock duration, and
+         * {@link LedgerFailurePolicy#FAIL_OPEN} reproduces the old behaviour for an explicit,
+         * documented exception. The degraded counter lives in this JVM, so it is exact for a
+         * single-instance deployment and per-instance (weaker) behind a load balancer.
+         */
+        private LedgerFailurePolicy ledgerFailurePolicy = LedgerFailurePolicy.FAIL_CLOSED;
+
+        /** Failure-ledger degradation strategy, see {@link #ledgerFailurePolicy}. */
+        public enum LedgerFailurePolicy {
+            /** Refuse the login when the audit ledger cannot be read or written. */
+            FAIL_CLOSED,
+            /** Fall back to an in-memory counter with the same threshold/window/duration. */
+            DEGRADED_COUNTER,
+            /** Legacy behaviour: ledger errors are ignored and the counter reads zero. */
+            FAIL_OPEN
+        }
+
+        /**
          * P0-6: the read-only legacy user database. Empty URL means "not configured": local/dev
          * falls back to the primary data source (where t_customer is a throwaway local table).
          */
@@ -653,6 +684,14 @@ public class SsoProperties {
         public void setTrustForwardedClientIp(boolean trustForwardedClientIp) {
             this.trustForwardedClientIp = trustForwardedClientIp;
         }
+
+        public LedgerFailurePolicy getLedgerFailurePolicy() {
+            return ledgerFailurePolicy;
+        }
+
+        public void setLedgerFailurePolicy(LedgerFailurePolicy ledgerFailurePolicy) {
+            this.ledgerFailurePolicy = ledgerFailurePolicy;
+        }
     }
 
     // ---------------------------------------------------------------------------------------
@@ -664,6 +703,27 @@ public class SsoProperties {
 
         /** Public clients must use PKCE (architecture 10.1). */
         private boolean enforcePkceForPublicClients = true;
+
+        /**
+         * P2-2 (deploy gate 4, 2026-11-30): whether a confidential client may authenticate with
+         * {@code client_secret_post}, i.e. send the secret in the form body instead of the
+         * {@code Authorization: Basic} header.
+         *
+         * <p>Off by default, and off in {@code deploy/application-prod.yml}, because nothing in the
+         * repository or the legacy ecosystem proves a client needs it: the legacy JSP never talked
+         * to this endpoint at all (it used CAS tickets), every existing test authenticates with
+         * Basic, and the only statement that "the legacy ecosystem posts form-encoded credentials"
+         * was an unsourced javadoc sentence. A secret in the request body is strictly weaker than
+         * Basic: it lands in access logs, proxy logs and tracing payloads far more easily than a
+         * header, and RFC 6749 §2.3.1 says a server SHOULD support Basic and MAY support post.
+         *
+         * <p>The flag is enforced twice on purpose. {@link AuthorizationServerConfig} only writes
+         * {@code client_secret_post} into a new client registration when this is on, and
+         * {@code SecurityConfig} removes the POST-body converter from the token endpoint when it is
+         * off - so the switch also applies to rows that were already registered with the method
+         * before the switch existed (the local H2 demo database, and any pre-existing prod row).
+         */
+        private boolean clientSecretPostEnabled = false;
 
         private Duration accessTokenTtl = Duration.ofMinutes(30);
 
@@ -683,6 +743,14 @@ public class SsoProperties {
 
         public void setEnforcePkceForPublicClients(boolean enforcePkceForPublicClients) {
             this.enforcePkceForPublicClients = enforcePkceForPublicClients;
+        }
+
+        public boolean isClientSecretPostEnabled() {
+            return clientSecretPostEnabled;
+        }
+
+        public void setClientSecretPostEnabled(boolean clientSecretPostEnabled) {
+            this.clientSecretPostEnabled = clientSecretPostEnabled;
         }
 
         public Duration getAccessTokenTtl() {
