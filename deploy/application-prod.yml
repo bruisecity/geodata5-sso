@@ -10,6 +10,12 @@ spring:
     url: ${SSO_DB_URL:${LEGACY_SSO_DB_URL:jdbc:postgresql://localhost:5432/sso}}
     username: ${SSO_DB_USER:${LEGACY_SSO_DB_USER:sso}}
     password: ${SSO_DB_PASSWORD:${LEGACY_SSO_DB_PASSWORD}}
+    # D2 (deploy gate, 2026-12-01): the base application.yml declares org.h2.Driver for the
+    # self-contained local demo. Without this override the production pool would take the H2
+    # driver to a PostgreSQL URL and die at first connection with
+    # "Driver org.h2.Driver claims to not accept jdbcUrl, jdbc:postgresql://...". That failure was
+    # masked only because D1 kept the primary pool from ever being created; fix them together.
+    driver-class-name: org.postgresql.Driver
   data:
     redis:
       host: ${SSO_REDIS_HOST:localhost}
@@ -41,6 +47,12 @@ management:
 
 sso:
   issuer: ${SSO_ISSUER:http://auth.geodata5.cn}
+  security:
+    # P2-2 (deploy gate 4): Basic only. client_secret_post puts the secret in the request body,
+    # where it lands in access logs and proxy traces; no client in this deployment needs it.
+    # Enforced twice: at client registration and by removing the endpoint converter, so rows
+    # seeded before this switch existed are covered too.
+    client-secret-post-enabled: false
   jwt:
     # P0-5: PEM (PKCS#8 + public key) mounted as a secret keeps the JWKS contract stable across
     # restarts and across instances. Empty = read/persist from the sso_signing_key table instead.
@@ -71,6 +83,11 @@ sso:
     table: t_customer
     username-column: username
     lock-threshold: 5
+    # P2-3 (deploy gate 4): an unreadable/unwritable audit ledger must never silently disable the
+    # lock policy. FAIL_CLOSED refuses the login instead; verify with
+    # LoginLedgerFailureInjectionTest before changing this to DEGRADED_COUNTER (per-JVM counter, so
+    # it under-counts behind more than one instance) or FAIL_OPEN (no protection at all).
+    ledger-failure-policy: FAIL_CLOSED
     # P0-6: the legacy MySQL instance. Use a READ-ONLY account; the pool is created with
     # readOnly=true and every write path throws before the driver sees the statement.
     datasource:
