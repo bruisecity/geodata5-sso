@@ -1,4 +1,4 @@
-# geodata5-sso
+# geodata5-sso-统一身份认证中心
 
 Geodata5 统一身份认证中心：**OAuth 2.1 / OIDC 授权服务器 + yelu-cas（Jasig CAS 3.5.2）协议兼容层**。
 
